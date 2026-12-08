@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import html
-import json
 import re
 from datetime import UTC, datetime
 from typing import Any
 
 from dbos import DBOSClient, DBOSPortableJSONSerializer
 
-from .runtime import DEFAULT_WORKFLOW_SCHEMAS, scrub_dsn, scrub_secrets_obj, validate_schema_name
+from .runtime import DEFAULT_WORKFLOW_SCHEMAS, scrub_dsn, validate_schema_name
 
 _WF_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
@@ -57,17 +56,6 @@ def _status_tone(status: str) -> str:
     return ""
 
 
-def _serialize_preview(value: Any, *, max_chars: int = 800) -> str:
-    if value is None:
-        return ""
-    cleaned = scrub_secrets_obj(value)
-    try:
-        raw = json.dumps(cleaned, indent=2, default=str)
-    except (TypeError, ValueError):
-        raw = scrub_dsn(str(cleaned))
-    return raw if len(raw) <= max_chars else raw[:max_chars] + "\n...<truncated>"
-
-
 def _status_to_dict(schema: str, wf: Any) -> dict[str, Any]:
     created_ms = getattr(wf, "created_at", None)
     updated_ms = getattr(wf, "updated_at", None)
@@ -88,8 +76,6 @@ def _status_to_dict(schema: str, wf: Any) -> dict[str, Any]:
         "updated_at": _fmt_epoch_ms(updated_ms),
         "completed_at": _fmt_epoch_ms(completed_ms),
         "duration_ms": dur_ms,
-        "input_preview": _serialize_preview(getattr(wf, "input", None)),
-        "output_preview": _serialize_preview(getattr(wf, "output", None)),
         "error": scrub_dsn(str(err_obj))[:400] if err_obj else "",
     }
 
@@ -99,7 +85,6 @@ def _step_to_dict(step: Any) -> dict[str, Any]:
     completed = step.get("completed_at_epoch_ms") if isinstance(step, dict) else getattr(step, "completed_at_epoch_ms", None)
     dur_ms = (completed - started) if (started is not None and completed is not None) else None
     err_obj = step.get("error") if isinstance(step, dict) else getattr(step, "error", None)
-    out_obj = step.get("output") if isinstance(step, dict) else getattr(step, "output", None)
     return {
         "function_id": step.get("function_id") if isinstance(step, dict) else getattr(step, "function_id", 0),
         "function_name": str(step.get("function_name") if isinstance(step, dict) else getattr(step, "function_name", "")),
@@ -108,7 +93,6 @@ def _step_to_dict(step: Any) -> dict[str, Any]:
         "duration_ms": dur_ms,
         "child_workflow_id": str((step.get("child_workflow_id") if isinstance(step, dict) else getattr(step, "child_workflow_id", "")) or ""),
         "status": "ERROR" if err_obj else "SUCCESS",
-        "output_preview": _serialize_preview(out_obj, max_chars=500),
         "error": scrub_dsn(str(err_obj))[:400] if err_obj else "",
     }
 
@@ -146,7 +130,7 @@ class WorkflowInspector:
             if s not in self.schemas:
                 continue
             try:
-                wfs = self._client_for(s).list_workflows(limit=limit_per_schema, sort_desc=True)
+                wfs = self._client_for(s).list_workflows(limit=limit_per_schema, sort_desc=True, load_input=False, load_output=False)
                 schema_info.append({"schema": s, "initialized": True, "count": len(wfs), "error": ""})
                 for wf in wfs:
                     rec = _status_to_dict(s, wf)
@@ -169,11 +153,11 @@ class WorkflowInspector:
         if s not in self.schemas or not _WF_ID_RE.match(workflow_id):
             return None
         cli = self._client_for(s)
-        wfs = cli.list_workflows(workflow_ids=[workflow_id])
+        wfs = cli.list_workflows(workflow_ids=[workflow_id], load_input=False, load_output=False)
         if not wfs:
             return None
         rec = _status_to_dict(s, wfs[0])
-        steps = [_step_to_dict(st) for st in cli.list_workflow_steps(workflow_id)]
+        steps = [_step_to_dict(st) for st in cli.list_workflow_steps(workflow_id, load_output=False)]
         return {**rec, "steps": steps}
 
     def render_index_html(self, *, limit_per_schema: int = 25, schema_filter: str = "", gallery_base_url: str = "") -> str:
@@ -239,27 +223,23 @@ def render_workflows_index_html(snapshot: dict[str, Any], *, gallery_base_url: s
 
 
 def render_workflow_detail_html(detail: dict[str, Any], *, gallery_base_url: str = "") -> str:
-    """Render a single durable workflow's step-by-step checkpoint timeline."""
+    """Render a single durable workflow's step-by-step checkpoint timeline (metadata-only, no raw payload exposure)."""
     base = gallery_base_url.rstrip("/")
     tone = _status_tone(str(detail.get("status") or ""))
     srows: list[str] = []
     for st in detail.get("steps") or []:
         stone = _status_tone(str(st.get("status") or ""))
         dur = f"{st['duration_ms']} ms" if st.get("duration_ms") is not None else "-"
-        body = ""
-        if st.get("error"):
-            body += f"<pre>{html.escape(str(st['error']))}</pre>"
-        elif st.get("output_preview"):
-            body += f"<pre>{html.escape(str(st['output_preview']))}</pre>"
+        err_block = f"<pre>{html.escape(str(st['error']))}</pre>" if st.get("error") else ""
+        child_note = f"<div class='muted'>child: <code>{html.escape(str(st['child_workflow_id']))}</code></div>" if st.get("child_workflow_id") else ""
         srows.append(
             f"<tr><td><code>#{st['function_id']}</code></td>"
-            f"<td><strong>{html.escape(str(st['function_name']))}</strong>{body}</td>"
+            f"<td><strong>{html.escape(str(st['function_name']))}</strong>{child_note}{err_block}</td>"
             f"<td><span class='pill {stone}'>{html.escape(str(st['status']))}</span></td>"
             f"<td>{html.escape(dur)}<div class='muted'>{html.escape(str(st['started_at']))}</div></td></tr>"
         )
     steps_html = "".join(srows) or "<tr><td colspan='4' class='muted'>No completed steps recorded yet.</td></tr>"
-    err_card = f"<div class='card'><h3>Error</h3><pre>{html.escape(str(detail['error']))}</pre></div>" if detail.get("error") else ""
-    out_card = f"<div class='card'><h3>Output</h3><pre>{html.escape(str(detail['output_preview']))}</pre></div>" if detail.get("output_preview") else ""
+    err_card = f"<div class='card'><h3>Error Summary (Scrubbed)</h3><pre>{html.escape(str(detail['error']))}</pre></div>" if detail.get("error") else ""
     return (
         f"<!doctype html><html><head><meta charset='utf-8'><title>Workflow {html.escape(str(detail['workflow_id']))}</title><style>{_GALLERY_CSS}</style></head>"
         f"<body><div class='wrap'><div class='top'><div><h1><code>{html.escape(str(detail['workflow_id']))}</code></h1>"
@@ -268,10 +248,10 @@ def render_workflow_detail_html(detail: dict[str, Any], *, gallery_base_url: str
         f"<span class='pill'>Name: {html.escape(str(detail['name']))}</span>"
         f"<span class='pill'>Recoveries: {int(detail.get('recovery_attempts') or 0)}</span></div></div>"
         f"<a class='btn' href='{base}/workflows?schema={html.escape(str(detail['schema']))}'>← All Workflows</a></div>"
-        f"<div class='card'><div class='muted'>Created: {html.escape(str(detail['created_at']))} · Completed: {html.escape(str(detail['completed_at']))} · Partition: <code>{html.escape(str(detail.get('partition_key') or '-'))}</code></div>"
-        f"<h3>Input (Secrets Scrubbed)</h3><pre>{html.escape(str(detail.get('input_preview') or '{}'))}</pre></div>"
-        f"{err_card}{out_card}"
+        f"<div class='card'><div class='muted'>Created: {html.escape(str(detail['created_at']))} · Completed: {html.escape(str(detail['completed_at']))} · Partition: <code>{html.escape(str(detail.get('partition_key') or '-'))}</code> · App Version: <code>{html.escape(str(detail.get('app_version') or '-'))}</code></div>"
+        f"<p class='muted' style='margin:8px 0 0'>Metadata-only read-only view (raw workflow inputs/outputs are omitted from the LAN gallery).</p></div>"
+        f"{err_card}"
         f"<h2>Checkpointed Steps ({len(detail.get('steps') or [])})</h2>"
-        f"<table><thead><tr><th>#</th><th>Step &amp; Output</th><th>Status</th><th>Duration</th></tr></thead>"
+        f"<table><thead><tr><th>#</th><th>Step</th><th>Status</th><th>Duration</th></tr></thead>"
         f"<tbody>{steps_html}</tbody></table></div></body></html>"
     )
