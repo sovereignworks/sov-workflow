@@ -176,6 +176,16 @@ class WorkflowInspector:
         steps = [_step_to_dict(st) for st in cli.list_workflow_steps(workflow_id)]
         return {**rec, "steps": steps}
 
+    def render_index_html(self, *, limit_per_schema: int = 25, schema_filter: str = "", gallery_base_url: str = "") -> str:
+        snap = self.list_all_workflows(limit_per_schema=limit_per_schema, schema_filter=schema_filter)
+        return render_workflows_index_html(snap, gallery_base_url=gallery_base_url)
+
+    def render_detail_html(self, schema: str, workflow_id: str, *, gallery_base_url: str = "") -> str | None:
+        detail = self.get_workflow_detail(schema, workflow_id)
+        if detail is None:
+            return None
+        return render_workflow_detail_html(detail, gallery_base_url=gallery_base_url)
+
     def close(self) -> None:
         for cli in self._clients.values():
             try:
