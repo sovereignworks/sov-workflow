@@ -1,0 +1,18 @@
+source_roots = ["."]
+exclude = ["tests", ".venv", "venv", "__pycache__"]
+
+[[modules]]
+path = "sov_workflow.runtime"
+depends_on = []
+
+[[modules]]
+path = "sov_workflow.inspector"
+depends_on = ["sov_workflow.runtime"]
+
+[[modules]]
+path = "sov_workflow.council"
+depends_on = ["sov_workflow.runtime"]
+
+[[modules]]
+path = "sov_workflow.qa_runner"
+depends_on = ["sov_workflow.runtime"]

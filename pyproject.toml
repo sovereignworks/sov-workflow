@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sov-workflow"
+version = "0.1.0"
+description = "Shared SovWorks durable workflow runtime, read-only Gallery inspector, QA sprint runner, and Council fan-out templates built on DBOS Transact + PostgreSQL 17."
+requires-python = ">=3.12"
+dependencies = [
+  "dbos>=3.7,<4",
+  "psycopg[binary]>=3.2",
+]
+
+[tool.setuptools.packages.find]
+include = ["sov_workflow*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["sov_workflow"]
