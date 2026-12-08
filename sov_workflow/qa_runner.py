@@ -469,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--mirror-dir", required=True)
     parser.add_argument("--push-url", required=True)
-    parser.add_argument("--enrolled-repos", default="/etc/sovworks/enrolled_repos.json")
+    parser.add_argument("--enrolled-repos", default="/etc/sovworks/enrolled-repos.json")
     parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
     parser.add_argument("--agent-token-file", required=True)
     parser.add_argument("--reviewer-agent-token-file")
