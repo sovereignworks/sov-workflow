@@ -16,3 +16,7 @@ depends_on = ["sov_workflow.runtime"]
 [[modules]]
 path = "sov_workflow.qa_runner"
 depends_on = ["sov_workflow.runtime"]
+
+[[modules]]
+path = "sov_workflow.blueprint"
+depends_on = ["sov_workflow.runtime"]
