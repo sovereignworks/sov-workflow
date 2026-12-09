@@ -73,6 +73,10 @@ class QARuntimeContext:
     verify_checks_fn: Any = None
     github_actions_app_id: int = 15368
     review_check_name: str = "sovworks-review"
+    builder_github_token_file: Path | None = None
+    reviewer_github_token_file: Path | None = None
+    token_loader: Any = None
+    gh_client_factory: Any = None
 
 
 _CTX: QARuntimeContext | None = None
@@ -84,9 +88,26 @@ def set_qa_runtime(ctx: QARuntimeContext) -> None:
     _CTX = ctx
 
 
+def refresh_github_clients(ctx: QARuntimeContext) -> None:
+    """Reload rotated GitHub App installation tokens from disk before GitHub API calls."""
+    loader = ctx.token_loader
+    factory = ctx.gh_client_factory
+    if loader is None or factory is None:
+        return
+    if ctx.builder_github_token_file is not None:
+        fresh_builder = loader(ctx.builder_github_token_file)
+        if fresh_builder != getattr(ctx.gh_builder, "token", None):
+            ctx.gh_builder = factory(fresh_builder)
+    if ctx.reviewer_github_token_file is not None:
+        fresh_reviewer = loader(ctx.reviewer_github_token_file)
+        if fresh_reviewer != getattr(ctx.gh_reviewer, "token", None):
+            ctx.gh_reviewer = factory(fresh_reviewer)
+
+
 def _require_ctx() -> QARuntimeContext:
     if _CTX is None:
         raise RuntimeError("qa_runtime_context_not_configured")
+    refresh_github_clients(_CTX)
     return _CTX
 
 
@@ -458,6 +479,10 @@ def _build_runtime_from_args(args: argparse.Namespace) -> QARuntimeContext:
         verify_checks_fn=qa_ship.verify_required_checks,
         github_actions_app_id=int(qa_ship.GITHUB_ACTIONS_APP_ID),
         review_check_name=str(qa_review.REVIEW_CHECK_NAME),
+        builder_github_token_file=Path(args.builder_github_token_file),
+        reviewer_github_token_file=Path(args.reviewer_github_token_file),
+        token_loader=qa_http.load_token_file,
+        gh_client_factory=qa_http.GitHubClient,
     )
 
 

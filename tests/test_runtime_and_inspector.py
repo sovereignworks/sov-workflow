@@ -17,7 +17,12 @@ from sov_workflow.inspector import (
     render_workflow_detail_html,
     render_workflows_index_html,
 )
-from sov_workflow.qa_runner import QARuntimeContext, run_sprint_workflow, set_qa_runtime
+from sov_workflow.qa_runner import (
+    QARuntimeContext,
+    refresh_github_clients,
+    run_sprint_workflow,
+    set_qa_runtime,
+)
 from sov_workflow.runtime import (
     enqueue_partitioned,
     launch_service_dbos,
@@ -84,6 +89,41 @@ class RuntimeHelpersTest(unittest.TestCase):
         self.assertEqual(obj["api_key"], "<redacted>")
         self.assertEqual(obj["nested"]["password"], "<redacted>")
         self.assertNotIn(":p@", obj["nested"]["url"])
+
+    def test_qa_runner_reloads_rotated_github_tokens(self) -> None:
+        class _TokGH:
+            def __init__(self, token: str) -> None:
+                self.token = token
+
+        with tempfile.TemporaryDirectory() as td:
+            b_file = Path(td) / "gh_builder"
+            r_file = Path(td) / "gh_reviewer"
+            b_file.write_text("tok_b_v1\n", encoding="utf-8")
+            r_file.write_text("tok_r_v1\n", encoding="utf-8")
+            ctx = QARuntimeContext(
+                repo_slug="sovereignworks/demo",
+                owner="sovereignworks",
+                short="demo",
+                mirror_dir=Path(td),
+                push_url="https://example.invalid/demo.git",
+                enrolled={},
+                agent=object(),
+                reviewer_agent=object(),
+                agile=object(),
+                agile_reviewer=object(),
+                gh_builder=_TokGH("tok_b_v1"),
+                gh_reviewer=_TokGH("tok_r_v1"),
+                review_app_id=6105695,
+                builder_github_token_file=b_file,
+                reviewer_github_token_file=r_file,
+                token_loader=lambda p: Path(p).read_text(encoding="utf-8").strip(),
+                gh_client_factory=_TokGH,
+            )
+            b_file.write_text("tok_b_v2\n", encoding="utf-8")
+            r_file.write_text("tok_r_v2\n", encoding="utf-8")
+            refresh_github_clients(ctx)
+            self.assertEqual(ctx.gh_builder.token, "tok_b_v2")
+            self.assertEqual(ctx.gh_reviewer.token, "tok_r_v2")
 
 
 class DBOSRuntimeAndFlowsTest(unittest.TestCase):
