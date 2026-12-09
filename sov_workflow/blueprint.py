@@ -595,7 +595,7 @@ def generate_whole_app_blueprint(
     select_family: str = "google",
     select_model: str = "gemini-4-neon-high",
     human_feedback: str = "",
-    timeout_s: float = 600.0,
+    timeout_s: float = 900.0,
     verify_playwright: bool = True,
 ) -> dict[str, Any]:
     """Run top-model Whole-App Blueprint synthesis via sov-agent, validate deterministically, render & verify HTML5."""
@@ -746,7 +746,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--select-family", default="google")
     parser.add_argument("--select-model", default="gemini-4-neon-high")
     parser.add_argument("--human-feedback", default="")
-    parser.add_argument("--timeout-s", type=float, default=600.0)
+    parser.add_argument("--timeout-s", type=float, default=900.0)
     parser.add_argument("--skip-playwright-verify", action="store_true")
     args = parser.parse_args(argv)
 
