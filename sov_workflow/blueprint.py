@@ -538,6 +538,8 @@ def generate_whole_app_blueprint(
     agent_token: str,
     blueprint_json_out: Path,
     html_out: Path,
+    prior_blueprint_json: Path | None = None,
+    target_version: int | None = None,
     select_family: str = "google",
     select_model: str = "gemini-4-neon-high",
     human_feedback: str = "",
@@ -550,10 +552,11 @@ def generate_whole_app_blueprint(
     backlog = _agile_rpc(agile_url, agile_token, "query_backlog", program_code=program_code) or []
     expected_epics, backlog_summary = _collect_expected_epics(backlog, program_code)
 
+    prev_source = prior_blueprint_json if prior_blueprint_json is not None else blueprint_json_out
     prev_record: dict[str, Any] | None = None
-    if blueprint_json_out.is_file():
+    if prev_source.is_file():
         try:
-            loaded = json.loads(blueprint_json_out.read_text(encoding="utf-8"))
+            loaded = json.loads(prev_source.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and isinstance(loaded.get("blueprint"), dict):
                 prev_record = loaded
         except ValueError:
@@ -622,7 +625,12 @@ def generate_whole_app_blueprint(
             "lane_key": last_run.get("lane_key"),
         }
 
-    new_version = (int(prev_record.get("version") or 0) + 1) if prev_record else 1
+    if target_version is not None:
+        if target_version < 1:
+            raise ValueError(f"invalid_target_version:{target_version}")
+        new_version = int(target_version)
+    else:
+        new_version = (int(prev_record.get("version") or 0) + 1) if prev_record else 1
     history = list((prev_record or {}).get("history") or [])
     now = _now_utc()
     model_used = str(last_run.get("lane_key") or select_model or "top")
@@ -681,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agent-token-file", required=True)
     parser.add_argument("--blueprint-json-out", required=True)
     parser.add_argument("--html-out", required=True)
+    parser.add_argument("--prior-blueprint-json", default="")
+    parser.add_argument("--target-version", type=int, default=None)
     parser.add_argument("--select-family", default="google")
     parser.add_argument("--select-model", default="gemini-4-neon-high")
     parser.add_argument("--human-feedback", default="")
@@ -699,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
         agent_token=agent_tok,
         blueprint_json_out=Path(args.blueprint_json_out),
         html_out=Path(args.html_out),
+        prior_blueprint_json=Path(args.prior_blueprint_json) if args.prior_blueprint_json else None,
+        target_version=args.target_version,
         select_family=args.select_family,
         select_model=args.select_model,
         human_feedback=args.human_feedback,
