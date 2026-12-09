@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -410,12 +411,13 @@ def _agent_call_and_wait(agent_url: str, token: str, payload: dict[str, Any], *,
     call_id = str(run.get("id") or "")
     deadline = datetime.now(UTC).timestamp() + max_wait_s
     while run.get("state") in ("queued", "running") and datetime.now(UTC).timestamp() < deadline:
+        time.sleep(2.0)
         poll_req = urllib.request.Request(
-            f"{agent_url.rstrip('/')}/v1/calls/{call_id}?wait_s=30",
+            f"{agent_url.rstrip('/')}/v1/calls/{call_id}",
             headers={"Authorization": f"Bearer {token}"},
             method="GET",
         )
-        with urllib.request.urlopen(poll_req, timeout=45.0) as resp:
+        with urllib.request.urlopen(poll_req, timeout=20.0) as resp:
             run = json.loads(resp.read().decode("utf-8"))
     return dict(run)
 
