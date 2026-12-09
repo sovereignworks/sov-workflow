@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.request
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ _BLUEPRINT_CSS = """
 :root{--bg:#0f1117;--panel:#171b24;--panel2:#1f2533;--border:#2c3447;--text:#e8ecf5;--muted:#98a2b8;--accent:#7aa2ff;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
 *{box-sizing:border-box}
 body{margin:0;font-family:Inter,ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--text);line-height:1.55}
-.wrap{max-width:1280px;margin:0 auto;padding:24px 20px 64px}
+.wrap{max-width:1440px;margin:0 auto;padding:24px 20px 64px}
 header.hero{background:linear-gradient(135deg,#171d2c,#1c2438);border:1px solid var(--border);border-radius:16px;padding:24px 28px;margin-bottom:22px}
 .eyebrow{text-transform:uppercase;letter-spacing:.1em;font-size:11px;color:var(--accent);font-weight:700}
 h1{margin:6px 0 8px;font-size:28px;line-height:1.2}
@@ -56,7 +57,7 @@ h3{font-size:15px;margin:0 0 8px}
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block}.dot.r{background:#f87171}.dot.y{background:#fbbf24}.dot.g{background:#34d399}
 .url{background:#0f131d;padding:3px 10px;border-radius:6px;flex:1;font-family:ui-monospace,monospace;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 iframe.bp-frame{width:100%;border:0;display:block;background:#11141b}
-iframe.bp-frame.desktop{height:560px}
+iframe.bp-frame.desktop{height:640px}
 iframe.bp-frame.mobile{height:640px}
 .hidden-vp{display:none !important}
 .grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}
@@ -123,6 +124,42 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return parsed
 
 
+_CONTAINER_TAGS = frozenset({"div", "section", "main", "aside", "header", "footer", "nav", "article", "table", "ul", "ol", "form"})
+
+
+class _TagBalanceParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.stack: list[str] = []
+        self.mismatch: str = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        t = tag.lower()
+        if t in _CONTAINER_TAGS:
+            self.stack.append(t)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _CONTAINER_TAGS and not self.mismatch:
+            if not self.stack:
+                self.mismatch = f"unexpected_closing_</{t}>"
+            elif self.stack[-1] != t:
+                self.mismatch = f"mismatched_</{t}>_expected_</{self.stack[-1]}>"
+            else:
+                self.stack.pop()
+
+
+def _check_html_tag_balance(fragment: str, label: str, errors: list[str]) -> None:
+    parser = _TagBalanceParser()
+    parser.feed(fragment)
+    parser.close()
+    if parser.mismatch:
+        errors.append(f"{label}: unbalanced HTML ({parser.mismatch})")
+    elif parser.stack:
+        errors.append(f"{label}: unclosed HTML container tag(s): {', '.join(parser.stack[-3:])}")
+
+
 def _check_safe_html(fragment: object, label: str, errors: list[str]) -> str:
     if not isinstance(fragment, str) or len(fragment.strip()) < 40:
         errors.append(f"{label}: must be a non-empty HTML fragment (>= 40 chars)")
@@ -134,6 +171,7 @@ def _check_safe_html(fragment: object, label: str, errors: list[str]) -> str:
     if bad:
         errors.append(f"{label}: contains forbidden token {bad.group(0)!r} (no scripts, inline event handlers, iframes, or external URLs)")
         return ""
+    _check_html_tag_balance(fragment, label, errors)
     return fragment.strip()
 
 
@@ -366,6 +404,18 @@ with sync_playwright() as p:
             tabs = page.locator(".tab-btn")
             for i in range(tabs.count()):
                 tabs.nth(i).click()
+                page.locator('.vp-btn[data-vp="desktop"]').click()
+                d_frame = page.locator(".screen-panel.active iframe.bp-frame.desktop").first.content_frame
+                if d_frame is not None:
+                    d_text_len = d_frame.locator("body").evaluate("el => (el.innerText || '').trim().length")
+                    if d_text_len < 10:
+                        page_errors.append(f"empty_desktop_iframe_tab_{i + 1}")
+                page.locator('.vp-btn[data-vp="mobile"]').click()
+                m_frame = page.locator(".screen-panel.active iframe.bp-frame.mobile").first.content_frame
+                if m_frame is not None:
+                    m_text_len = m_frame.locator("body").evaluate("el => (el.innerText || '').trim().length")
+                    if m_text_len < 10:
+                        page_errors.append(f"empty_mobile_iframe_tab_{i + 1}")
             for vp in ("desktop", "mobile", "both"):
                 page.locator(f'.vp-btn[data-vp="{vp}"]').click()
         overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
