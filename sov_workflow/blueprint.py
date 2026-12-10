@@ -28,53 +28,8 @@ _EPIC_CODE_RE = re.compile(r"^([A-Z]{2,12}-\d+)")
 _COLOR_RE = re.compile(r"^(#[0-9a-fA-F]{3,8}|rgba?\([^)]{1,40}\)|[a-zA-Z]{3,20})$")
 _MAX_HTML_BYTES = 120_000
 
-_BLUEPRINT_CSS = """
-:root{--bg:#0f1117;--panel:#171b24;--panel2:#1f2533;--border:#2c3447;--text:#e8ecf5;--muted:#98a2b8;--accent:#7aa2ff;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
-*{box-sizing:border-box}
-body{margin:0;font-family:Inter,ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--text);line-height:1.55}
-.wrap{max-width:1440px;margin:0 auto;padding:24px 20px 64px}
-header.hero{background:linear-gradient(135deg,#171d2c,#1c2438);border:1px solid var(--border);border-radius:16px;padding:24px 28px;margin-bottom:22px}
-.eyebrow{text-transform:uppercase;letter-spacing:.1em;font-size:11px;color:var(--accent);font-weight:700}
-h1{margin:6px 0 8px;font-size:28px;line-height:1.2}
-h2{font-size:19px;margin:28px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--border)}
-h3{font-size:15px;margin:0 0 8px}
-.meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
-.pill{display:inline-flex;align-items:center;padding:4px 11px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--border);background:var(--panel2);color:var(--text)}
-.pill.ok{color:var(--ok);border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.1)}
-.pill.warn{color:var(--warn);border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.1)}
-.pill.bad{color:var(--bad);border-color:rgba(248,113,113,.35);background:rgba(248,113,113,.1)}
-.toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}
-.tabs{display:flex;flex-wrap:wrap;gap:8px}
-.tab-btn,.vp-btn{background:var(--panel2);color:var(--text);border:1px solid var(--border);padding:8px 13px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600}
-.tab-btn.active,.vp-btn.active{background:var(--accent);color:#0c1020;border-color:var(--accent)}
-.screen-panel{display:none}.screen-panel.active{display:block}
-.vp-grid{display:grid;gap:18px;grid-template-columns:1fr}
-.vp-grid.both{grid-template-columns:minmax(0,1fr) 410px;align-items:start}
-@media(max-width:1040px){.vp-grid.both{grid-template-columns:1fr}}
-.frame{border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#0b0e14;box-shadow:0 12px 32px rgba(0,0,0,.35)}
-.frame.phone{max-width:410px;border-radius:22px;border:2px solid #3c4863;margin:0 auto;width:100%}
-.bar{background:#1e2433;color:#cbd5e1;padding:8px 12px;display:flex;align-items:center;gap:8px;font-size:12px}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block}.dot.r{background:#f87171}.dot.y{background:#fbbf24}.dot.g{background:#34d399}
-.url{background:#0f131d;padding:3px 10px;border-radius:6px;flex:1;font-family:ui-monospace,monospace;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-iframe.bp-frame{width:100%;border:0;display:block;background:#11141b}
-iframe.bp-frame.desktop{height:640px}
-iframe.bp-frame.mobile{height:640px}
-.hidden-vp{display:none !important}
-.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px;min-width:0}
-.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--border);border-radius:10px}
-.table-wrap table{border:0;border-radius:0}
-.muted{color:var(--muted);font-size:13px}
-.swatches{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.swatch{display:flex;align-items:center;gap:6px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:5px 9px;font-size:12px}
-.chip{width:14px;height:14px;border-radius:4px;border:1px solid rgba(255,255,255,.2);display:inline-block}
-table{width:100%;border-collapse:collapse;font-size:13px;background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden}
-th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
-th{background:var(--panel2);color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
-tr:last-child td{border-bottom:none}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-footer{margin-top:36px;text-align:center;color:var(--muted);font-size:12px}
-"""
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_BLUEPRINT_CSS = (_ASSETS_DIR / "blueprint.css").read_text(encoding="utf-8")
 
 _BLUEPRINT_JS = """
 const tabs = document.querySelectorAll('.tab-btn');
@@ -386,45 +341,7 @@ def verify_blueprint_html_playwright(html_path: Path) -> dict[str, Any]:
     pw_python = Path("/opt/sovworks/playwright-venv/bin/python")
     if not pw_python.is_file():
         return {"verified": False, "skipped": True, "reason": "playwright_venv_missing"}
-    script = r"""
-import json, sys
-from pathlib import Path
-from playwright.sync_api import sync_playwright
-
-url = Path(sys.argv[1]).resolve().as_uri()
-console_errors, page_errors = [], []
-with sync_playwright() as p:
-    b = p.chromium.launch(headless=True)
-    for w, h in ((1440, 900), (390, 844)):
-        page = b.new_page(viewport={"width": w, "height": h})
-        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
-        page.on("pageerror", lambda e: page_errors.append(str(e)))
-        page.goto(url, wait_until="load")
-        if w == 1440:
-            tabs = page.locator(".tab-btn")
-            for i in range(tabs.count()):
-                tabs.nth(i).click()
-                page.locator('.vp-btn[data-vp="desktop"]').click()
-                d_frame = page.locator(".screen-panel.active iframe.bp-frame.desktop").first.content_frame
-                if d_frame is not None:
-                    d_text_len = d_frame.locator("body").evaluate("el => (el.innerText || '').trim().length")
-                    if d_text_len < 10:
-                        page_errors.append(f"empty_desktop_iframe_tab_{i + 1}")
-                page.locator('.vp-btn[data-vp="mobile"]').click()
-                m_frame = page.locator(".screen-panel.active iframe.bp-frame.mobile").first.content_frame
-                if m_frame is not None:
-                    m_text_len = m_frame.locator("body").evaluate("el => (el.innerText || '').trim().length")
-                    if m_text_len < 10:
-                        page_errors.append(f"empty_mobile_iframe_tab_{i + 1}")
-            for vp in ("desktop", "mobile", "both"):
-                page.locator(f'.vp-btn[data-vp="{vp}"]').click()
-        overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
-        if overflow > 2:
-            page_errors.append(f"outer_horizontal_overflow_{w}px:{overflow}")
-        page.close()
-    b.close()
-print(json.dumps({"verified": not console_errors and not page_errors, "console_errors": console_errors, "page_errors": page_errors}))
-"""
+    script = (_ASSETS_DIR / "blueprint_verify.py.tmpl").read_text(encoding="utf-8")
     env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": "/opt/sovworks/ms-playwright"}
     proc = subprocess.run([str(pw_python), "-c", script, str(html_path)], env=env, capture_output=True, text=True, timeout=60, check=False)
     if proc.returncode != 0:
@@ -536,47 +453,7 @@ def _build_blueprint_prompt(
         parts.append(f"\nHuman Operator Design Direction & Lessons Learned (MUST honor faithfully):\n{human_feedback.strip()[:4000]}")
     if repair_errors:
         parts.append("\nPREVIOUS OUTPUT FAILED DETERMINISTIC VALIDATION — FIX ALL OF THESE:\n- " + "\n- ".join(repair_errors))
-    parts.append(
-        "\nReturn ONLY valid JSON wrapped in <blueprint_json>...</blueprint_json> matching this exact schema:\n"
-        '{\n'
-        '  "product_name": "string",\n'
-        '  "tagline": "string",\n'
-        '  "revision_summary": "concise summary of design or changes",\n'
-        '  "design_system": {\n'
-        '    "default_theme": "dark",\n'
-        '    "themes": {\n'
-        '      "dark": {"bg": "#...", "surface": "#...", "surface2": "#...", "border": "#...", "text": "#...", "muted": "#...", "accent": "#...", "success": "#..."},\n'
-        '      "light": {"bg": "#...", "surface": "#...", "surface2": "#...", "border": "#...", "text": "#...", "muted": "#...", "accent": "#...", "success": "#..."}\n'
-        '    },\n'
-        '    "typography": {"ui_font": "...", "prose_font": "...", "mono_font": "..."},\n'
-        '    "layout_rules": ["..."]\n'
-        '  },\n'
-        '  "shell": {\n'
-        '    "desktop_layout": "string",\n'
-        '    "mobile_layout": "string",\n'
-        '    "nav_items": [{"id": "outline", "label": "Outline", "mvp": "MVP 1", "summary": "..."}]\n'
-        '  },\n'
-        '  "screens": [\n'
-        '    {\n'
-        '      "id": "slug",\n'
-        '      "name": "Screen Name",\n'
-        '      "mvp": "MVP 1-2",\n'
-        '      "story_codes": ["CODEX-01", "CODEX-02"],\n'
-        '      "route": "/path",\n'
-        '      "caption": "plain-English explanation",\n'
-        '      "desktop_html": "<div style=\'...\'>high-fidelity realistic desktop UI mockup using inline CSS ONLY, NO <script>, NO event handlers, NO external URLs, NO <iframe></div>",\n'
-        '      "mobile_html": "<div style=\'...\'>high-fidelity realistic 390px phone UI mockup using inline CSS ONLY, 44px touch targets, 0 horizontal overflow, NO <script>, NO external URLs</div>"\n'
-        '    }\n'
-        '  ],\n'
-        '  "ui_invariants": [\n'
-        '    {"id": "UI-01", "rule": "concrete enforceable UI invariant", "enforcer": "playwright_e2e | static_lint | css_tokens", "target": "desktop+mobile"}\n'
-        '  ]\n'
-        '}\n'
-        "CRITICAL RULES:\n"
-        "- Include 5 to 7 polished screens covering ALL MVPs (100% of Required Epics listed above must appear in screens[].story_codes!).\n"
-        "- Every desktop_html and mobile_html must look like a real, refined, modern product UI (inline styles only; NEVER use <script>, on*=, <iframe>, or http(s):// URLs).\n"
-        "- Keep each HTML fragment crisp and compact (<20 KB each) so the entire blueprint JSON is fast and clean."
-    )
+    parts.append((_ASSETS_DIR / "blueprint_prompt.md").read_text(encoding="utf-8"))
     return "\n".join(parts)
 
 

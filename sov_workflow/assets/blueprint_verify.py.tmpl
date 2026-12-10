@@ -1,0 +1,37 @@
+import json, sys
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+url = Path(sys.argv[1]).resolve().as_uri()
+console_errors, page_errors = [], []
+with sync_playwright() as p:
+    b = p.chromium.launch(headless=True)
+    for w, h in ((1440, 900), (390, 844)):
+        page = b.new_page(viewport={"width": w, "height": h})
+        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.goto(url, wait_until="load")
+        if w == 1440:
+            tabs = page.locator(".tab-btn")
+            for i in range(tabs.count()):
+                tabs.nth(i).click()
+                page.locator('.vp-btn[data-vp="desktop"]').click()
+                d_frame = page.locator(".screen-panel.active iframe.bp-frame.desktop").first.content_frame
+                if d_frame is not None:
+                    d_text_len = d_frame.locator("body").evaluate("el => (el.innerText || '').trim().length")
+                    if d_text_len < 10:
+                        page_errors.append(f"empty_desktop_iframe_tab_{i + 1}")
+                page.locator('.vp-btn[data-vp="mobile"]').click()
+                m_frame = page.locator(".screen-panel.active iframe.bp-frame.mobile").first.content_frame
+                if m_frame is not None:
+                    m_text_len = m_frame.locator("body").evaluate("el => (el.innerText || '').trim().length")
+                    if m_text_len < 10:
+                        page_errors.append(f"empty_mobile_iframe_tab_{i + 1}")
+            for vp in ("desktop", "mobile", "both"):
+                page.locator(f'.vp-btn[data-vp="{vp}"]').click()
+        overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+        if overflow > 2:
+            page_errors.append(f"outer_horizontal_overflow_{w}px:{overflow}")
+        page.close()
+    b.close()
+print(json.dumps({"verified": not console_errors and not page_errors, "console_errors": console_errors, "page_errors": page_errors}))

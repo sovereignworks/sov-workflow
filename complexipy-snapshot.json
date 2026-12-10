@@ -1,0 +1,62 @@
+[
+  {
+    "path": "sov_workflow/beta_tester.py",
+    "file_name": "beta_tester.py",
+    "functions": [
+      {
+        "name": "validate_persona_spec",
+        "complexity": 44
+      },
+      {
+        "name": "render_beta_report_html",
+        "complexity": 50
+      }
+    ]
+  },
+  {
+    "path": "sov_workflow/blueprint.py",
+    "file_name": "blueprint.py",
+    "functions": [
+      {
+        "name": "render_blueprint_html",
+        "complexity": 36
+      },
+      {
+        "name": "generate_whole_app_blueprint",
+        "complexity": 41
+      },
+      {
+        "name": "validate_blueprint_payload",
+        "complexity": 60
+      }
+    ]
+  },
+  {
+    "path": "sov_workflow/inspector.py",
+    "file_name": "inspector.py",
+    "functions": [
+      {
+        "name": "render_workflow_detail_html",
+        "complexity": 16
+      },
+      {
+        "name": "render_workflows_index_html",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "sov_workflow/qa_runner.py",
+    "file_name": "qa_runner.py",
+    "functions": [
+      {
+        "name": "step_find_open_pr",
+        "complexity": 26
+      },
+      {
+        "name": "run_sprint_workflow",
+        "complexity": 87
+      }
+    ]
+  }
+]
