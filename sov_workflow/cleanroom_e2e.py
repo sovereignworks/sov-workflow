@@ -450,7 +450,12 @@ def _stage4_shell_and_security(work: Path, results: list[CheckResult]) -> None:
         import os
 
         prev = os.environ.get("SOV_SHELL_EXTRA_PACKS")
-        os.environ["SOV_SHELL_EXTRA_PACKS"] = "/home/neon/work/sov-control/packs/sovworks-ops"
+        repos_root = Path(
+            os.environ.get("SOV_REPOS_ROOT") or Path(__file__).resolve().parents[2]
+        ).resolve()
+        os.environ["SOV_SHELL_EXTRA_PACKS"] = str(
+            repos_root / "sov-control" / "packs" / "sovworks-ops"
+        )
         app = create_app(work / "shell_data", allowed_hosts=["testserver", "127.0.0.1"])
         try:
             with TestClient(app) as client:
