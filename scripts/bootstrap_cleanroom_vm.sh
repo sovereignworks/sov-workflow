@@ -9,7 +9,7 @@ WORK_DIR="/opt/sov-cleanroom"
 MIRROR_DIR=""
 SKIP_APT=0
 ORG_URL="https://github.com/sovereignworks"
-REPOS=(sov-expert sov-cover sov-pub-kit the-infinite-codex sov-shell sov-qa sov-agent sov-control)
+REPOS=(sov-expert sov-cover sov-pub-kit the-infinite-codex sov-shell sov-qa sov-agent sov-control sov-workflow)
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -56,10 +56,13 @@ if [[ ! -x "${VENV}/bin/python" ]]; then
 fi
 "${VENV}/bin/pip" install --quiet --upgrade pip
 "${VENV}/bin/pip" install --quiet \
-  fastapi uvicorn pydantic sqlalchemy pillow reportlab pyyaml jsonschema pytest httpx playwright
-"${VENV}/bin/playwright" install chromium
+  fastapi uvicorn pydantic sqlalchemy alembic pillow reportlab pyyaml jsonschema pytest httpx playwright python-multipart passlib bcrypt pyjwt dbos
+if [[ ! -d "/opt/sovworks/ms-playwright" ]]; then
+  "${VENV}/bin/playwright" install chromium
+fi
 
-export PYTHONPATH="${WORK_DIR}/repos/sov-expert:${WORK_DIR}/repos/sov-cover:${WORK_DIR}/repos/sov-pub-kit:${WORK_DIR}/repos/the-infinite-codex:${WORK_DIR}/repos/sov-shell:${WORK_DIR}/repos/sov-qa:${WORK_DIR}/repos/sov-agent:${PYTHONPATH:-}"
+export SOV_REPOS_ROOT="${WORK_DIR}/repos"
+export PYTHONPATH="${WORK_DIR}/repos/sov-workflow:${WORK_DIR}/repos/sov-expert:${WORK_DIR}/repos/sov-cover:${WORK_DIR}/repos/sov-pub-kit:${WORK_DIR}/repos/the-infinite-codex:${WORK_DIR}/repos/sov-shell:${WORK_DIR}/repos/sov-qa:${WORK_DIR}/repos/sov-agent"
 
 echo "[cleanroom] Step 1/3: Validating all 4 SOV App Expert Packs via sov-expert check-pack..."
 for pack in \
