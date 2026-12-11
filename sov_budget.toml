@@ -21,11 +21,15 @@ capabilities = [
   { id = "council-fanout", note = "Multi-agent Council fan-out workflow template" },
   { id = "whole-app-blueprint", note = "Whole-App HTML5 Blueprint generator & Playwright verifier" },
   { id = "beta-tester", note = "Lunduke Playwright simulated-author beta tester" },
+  { id = "lunduke-explorer", note = "Exploratory Playwright state-graph fuzzer and multi-oracle detector" },
+  { id = "cleanroom-e2e", note = "Clean-room full-system cross-app E2E verification harness" },
+  { id = "sov-exam", note = "Lane-agnostic static + live throwaway stack adversarial exam harness" },
 ]
 
 [file_statement_overrides]
 "sov_workflow/blueprint.py" = 360
 "sov_workflow/qa_runner.py" = 360
+"sov_workflow/cleanroom_e2e.py" = 310
 
 [func_statement_overrides]
 "sov_workflow/qa_runner.py:run_sprint_workflow" = 86

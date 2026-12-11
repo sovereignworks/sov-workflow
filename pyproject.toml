@@ -12,6 +12,9 @@ dependencies = [
   "psycopg[binary]>=3.2",
 ]
 
+[project.scripts]
+sov-exam = "sov_workflow.exam_runner:main"
+
 [tool.setuptools.packages.find]
 include = ["sov_workflow*"]
 

@@ -20,3 +20,15 @@ depends_on = ["sov_workflow.runtime"]
 [[modules]]
 path = "sov_workflow.blueprint"
 depends_on = ["sov_workflow.runtime"]
+
+[[modules]]
+path = "sov_workflow.exam_sandbox"
+depends_on = []
+
+[[modules]]
+path = "sov_workflow.exam_scorecard"
+depends_on = []
+
+[[modules]]
+path = "sov_workflow.exam_runner"
+depends_on = ["sov_workflow.exam_sandbox", "sov_workflow.exam_scorecard"]

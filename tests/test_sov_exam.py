@@ -1,0 +1,280 @@
+"""Real-boundary tests for sov-exam throwaway sandbox, grounding, PoC verification, and comparison."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from sov_workflow.exam_runner import main as exam_main
+from sov_workflow.exam_runner import run_exam
+from sov_workflow.exam_sandbox import ExamSandbox, resolve_repos_root
+from sov_workflow.exam_scorecard import (
+    compare_exam_reports,
+    extract_json_payload,
+    render_comparison_markdown,
+    render_markdown_report,
+    verify_grounding,
+    verify_pocs,
+)
+
+
+def _http_json(url: str, *, method: str = "GET", token: str | None = None, body: dict | None = None) -> tuple[int, dict]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with opener.open(req, timeout=20.0) as resp:
+        return int(resp.status), json.loads(resp.read().decode("utf-8"))
+
+
+class SovExamTests(unittest.TestCase):
+    def test_grounding_and_path_traversal_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "demo-repo"
+            repo.mkdir()
+            (repo / "mod.py").write_text("line1\nsecret_check()\nline3\n", encoding="utf-8")
+            findings = [
+                {"id": "F-1", "repo": "demo-repo", "file": "mod.py", "line": 2, "severity": "P1", "title": "real"},
+                {"id": "F-2", "repo": "demo-repo", "file": "mod.py", "line": 99, "severity": "P2", "title": "oob"},
+                {"id": "F-3", "repo": "demo-repo", "file": "../../etc/passwd", "line": 1, "severity": "P0", "title": "trav"},
+                {"id": "F-4", "location": "demo-repo:mod.py:1", "severity": "P2", "title": "loc-str"},
+            ]
+            res = verify_grounding(findings, root)
+            self.assertTrue(res[0]["grounded"])
+            self.assertEqual(res[0]["grounded_snippet"], "secret_check()")
+            self.assertFalse(res[1]["grounded"])
+            self.assertFalse(res[2]["grounded"])
+            self.assertTrue(res[3]["grounded"])
+
+    def test_extract_json_and_poc_verification_real_sandbox(self) -> None:
+        parsed = extract_json_payload('preamble\n```json\n{"findings":[{"id":"F-1"}]}\n```\ntrailer')
+        self.assertEqual(parsed["findings"][0]["id"], "F-1")
+
+        # Fast-fail check when sibling repos are absent
+        with tempfile.TemporaryDirectory() as empty_root, self.assertRaises(FileNotFoundError):
+            ExamSandbox(repos_root=empty_root, start_shell=False).start()
+
+        root = resolve_repos_root()
+        if not (shutil.which("bwrap") and (root / "sov-agent").is_dir() and (root / "sov-shell").is_dir()):
+            self.skipTest("bwrap or sibling sov-agent/sov-shell checkouts unavailable in isolated workspace")
+
+        sandbox = ExamSandbox(repos_root=root, start_shell=True)
+        root_path: Path | None = None
+        agent_pid = 0
+        shell_pid = 0
+        with sandbox as manifest:
+            root_path = Path(manifest["root"])
+            agent = manifest["sov_agent"]
+            shell = manifest["sov_shell"]
+            agent_pid = int(agent["pid"])
+            shell_pid = int(shell["pid"])
+            self.assertTrue(root_path.is_dir())
+            self.assertTrue(manifest["throwaway"])
+
+            # 1. Real throwaway sov-agent: ok call + 429 failover + restricted 403
+            admin_tok = agent["tokens"]["exam-admin"]
+            pub_tok = agent["tokens"]["exam-restricted"]
+            st, r_ok = _http_json(
+                f"{agent['url']}/v1/calls",
+                method="POST",
+                token=admin_tok,
+                body={"schema_version": 1, "prompt": "hello_exam", "select": {"alias": "exam_ranked"}, "wait_s": 15},
+            )
+            self.assertEqual((st, r_ok["state"], r_ok["family"]), (200, "done", "openai"))
+            self.assertIn("MOCK_OK:hello_exam", r_ok["answer"])
+
+            _, r_429 = _http_json(
+                f"{agent['url']}/v1/calls",
+                method="POST",
+                token=admin_tok,
+                body={"schema_version": 1, "prompt": "MOCK_429", "select": {"alias": "exam_ranked"}, "wait_s": 15},
+            )
+            self.assertEqual(r_429["state"], "failed")
+            _, r_failover = _http_json(
+                f"{agent['url']}/v1/calls",
+                method="POST",
+                token=admin_tok,
+                body={"schema_version": 1, "prompt": "after_429", "select": {"alias": "exam_ranked"}, "wait_s": 15},
+            )
+            self.assertEqual((r_failover["state"], r_failover["family"]), ("done", "xai"))
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                _http_json(
+                    f"{agent['url']}/v1/calls",
+                    method="POST",
+                    token=pub_tok,
+                    body={"schema_version": 1, "prompt": "hi", "select": {"client": "grok"}, "wait_s": 5},
+                )
+            self.assertEqual(ctx.exception.code, 403)
+
+            # 2. Real throwaway sov-shell health & vault home
+            sh_st, sh_health = _http_json(f"{shell['url']}/health")
+            self.assertEqual(sh_st, 200)
+            self.assertTrue(sh_health.get("ok"))
+
+            # 3. Independent PoC runner: one confirms against live throwaway agent, one fails cleanly
+            pocs = [
+                {
+                    "id": "POC-1",
+                    "severity": "P1",
+                    "title": "Health reachable on throwaway stack",
+                    "script": (
+                        "import json, os, urllib.request\n"
+                        "m = json.loads(os.environ['EXAM_MANIFEST_JSON'])\n"
+                        "with urllib.request.urlopen(m['sov_agent']['url'] + '/health', timeout=5) as r:\n"
+                        "    assert r.status == 200\n"
+                        "print('POC_CONFIRMED: throwaway agent health 200')\n"
+                    ),
+                },
+                {
+                    "id": "POC-2",
+                    "severity": "P0",
+                    "title": "Unreproduced fake bug",
+                    "script": "import sys\nsys.exit(1)\n",
+                },
+            ]
+            v = verify_pocs(pocs, manifest, timeout_s=15.0)
+            self.assertTrue(v[0]["confirmed"])
+            self.assertIn("throwaway agent health 200", v[0]["verification"]["evidence"])
+            self.assertFalse(v[1]["confirmed"])
+
+        # Guaranteed cleanup: root removed and PIDs gone
+        assert root_path is not None
+        self.assertFalse(root_path.exists())
+        for pid in (agent_pid, shell_pid):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_lane_agnostic_runner_and_model_comparison(self) -> None:
+        seen_selectors: list[dict] = []
+
+        def fake_submit(agent_url, token, payload, **kw):
+            seen_selectors.append(dict(payload["select"]))
+            if payload.get("writable_workspace"):
+                return {
+                    "id": "c2",
+                    "state": "done",
+                    "lane_key": f"lane/{payload['select']}",
+                    "family": "openai",
+                    "input_tokens": 120,
+                    "output_tokens": 80,
+                    "answer": json.dumps(
+                        {
+                            "pocs": [
+                                {
+                                    "id": "POC-1",
+                                    "finding_id": "F-1",
+                                    "severity": "P1",
+                                    "title": "Live check",
+                                    "script": "import json, os; m=json.loads(os.environ['EXAM_MANIFEST_JSON']); assert m['throwaway']; print('POC_CONFIRMED: isolated ok')",
+                                }
+                            ]
+                        }
+                    ),
+                }
+            return {
+                "id": "c1",
+                "state": "done",
+                "lane_key": f"lane/{payload['select']}",
+                "family": "openai",
+                "input_tokens": 200,
+                "output_tokens": 100,
+                "answer": json.dumps(
+                    {
+                        "findings": [
+                            {"id": "F-1", "severity": "P1", "repo": "demo-repo", "file": "mod.py", "line": 1, "title": "Grounded", "live_hypothesis": "test"},
+                            {"id": "F-2", "severity": "P2", "repo": "demo-repo", "file": "no_such.py", "line": 5, "title": "Noise"},
+                        ]
+                    }
+                ),
+            }
+
+        class FakeSandbox:
+            def __init__(self, **_kw):
+                self.m = {"throwaway": True, "sov_agent": {"url": "http://127.0.0.1:1"}, "sov_shell": None}
+
+            def __enter__(self):
+                return self.m
+
+            def __exit__(self, *_a):
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td)
+            (fake_root / "demo-repo").mkdir()
+            (fake_root / "demo-repo" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+            r_astra = run_exam(
+                select={"client": "codex", "model": "gpt-6.3-astra"},
+                repos=["demo-repo"],
+                mode="full",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=fake_submit,
+                sandbox_factory=FakeSandbox,
+            )
+            r_opus = run_exam(
+                select={"alias": "review_standard"},
+                repos=["demo-repo"],
+                mode="static",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=fake_submit,
+                sandbox_factory=FakeSandbox,
+            )
+            r_failed = run_exam(
+                select={"alias": "broken_lane"},
+                repos=["demo-repo"],
+                mode="static",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=lambda *_a, **_kw: {"id": "c_err", "state": "failed", "error": "timeout"},
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(seen_selectors[0], {"client": "codex", "model": "gpt-6.3-astra"})
+            self.assertEqual(seen_selectors[-1], {"alias": "review_standard"})
+            self.assertEqual(r_astra["status"], "ok")
+            self.assertEqual(r_astra["schema_version"], "sov.exam.report@1")
+            self.assertEqual(r_astra["scorecard"]["confirmed_live_total"], 1)
+            self.assertEqual(r_astra["scorecard"]["ungrounded_static_total"], 1)
+            self.assertEqual(r_failed["status"], "failed")
+            self.assertEqual(r_failed["scorecard"]["grounding_rate_pct"], 0.0)
+            self.assertTrue(r_failed["errors"])
+            self.assertIn("Confirmed Live Bugs", render_markdown_report(r_astra))
+
+            r_malformed = run_exam(
+                select={"alias": "malformed_lane"},
+                repos=["demo-repo"],
+                mode="static",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=lambda *_a, **_kw: {"id": "c_bad", "state": "done", "answer": '{"findings":[null]}'},
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(r_malformed["status"], "failed")
+            self.assertIn("non_object", r_malformed["errors"][0])
+
+            comp = compare_exam_reports([r_failed, r_opus, r_astra])
+            self.assertEqual(comp["rows"][0]["confirmed_live"], 1)
+            self.assertEqual(comp["rows"][-1]["status"], "failed")
+            self.assertIn("SovWorks Exam — Model Comparison", render_comparison_markdown(comp))
+
+            p1, p2 = fake_root / "a.json", fake_root / "b.json"
+            p1.write_text(json.dumps(r_astra), encoding="utf-8")
+            p2.write_text(json.dumps(r_opus), encoding="utf-8")
+            self.assertEqual(exam_main(["compare", str(p1), str(p2), "--json"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
