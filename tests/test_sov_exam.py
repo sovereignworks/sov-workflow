@@ -303,6 +303,16 @@ class SovExamTests(unittest.TestCase):
         self.assertGreaterEqual(live_res["total"], 8)
         self.assertLess(live_res["elapsed_s"], 20.0)
 
+    def test_prompts_encode_solo_operator_triage_and_stage2_budget(self) -> None:
+        from sov_workflow.exam_runner import build_live_prompt, build_static_prompt
+
+        sp = build_static_prompt(["sov-agent", "sov-shell"])
+        self.assertIn("Tier-1", sp)
+        self.assertIn("accepted solo-operator risks", sp)
+        self.assertIn("multi-tenant RBAC", sp)
+        lp = build_live_prompt({"sov_agent": {"url": "http://127.0.0.1:1"}, "sov_shell": None}, [])
+        self.assertIn("3-5 highest-impact Tier-1", lp)
+
 
 if __name__ == "__main__":
     unittest.main()
