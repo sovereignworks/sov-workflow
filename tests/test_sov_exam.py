@@ -253,6 +253,18 @@ class SovExamTests(unittest.TestCase):
             self.assertTrue(r_failed["errors"])
             self.assertIn("Confirmed Live Bugs", render_markdown_report(r_astra))
 
+            r_malformed = run_exam(
+                select={"alias": "malformed_lane"},
+                repos=["demo-repo"],
+                mode="static",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=lambda *_a, **_kw: {"id": "c_bad", "state": "done", "answer": '{"findings":[null]}'},
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(r_malformed["status"], "failed")
+            self.assertIn("non_object", r_malformed["errors"][0])
+
             comp = compare_exam_reports([r_failed, r_opus, r_astra])
             self.assertEqual(comp["rows"][0]["confirmed_live"], 1)
             self.assertEqual(comp["rows"][-1]["status"], "failed")

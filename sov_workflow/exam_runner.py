@@ -143,8 +143,11 @@ def _stage_error(stage: str, call: dict[str, Any], parsed: dict[str, Any], requi
     if st != "done":
         err = str(call.get("error") or "").strip()
         return f"{stage}_call_not_done:{st}" + (f":{err[:180]}" if err else "")
-    if not isinstance(parsed.get(required_key), list):
+    items = parsed.get(required_key)
+    if not isinstance(items, list):
         return f"{stage}_malformed_json_missing_{required_key}"
+    if any(not isinstance(item, dict) for item in items):
+        return f"{stage}_malformed_json_non_object_in_{required_key}"
     return None
 
 
