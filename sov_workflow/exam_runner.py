@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .exam_regression import run_verify_live
 from .exam_sandbox import ExamSandbox, resolve_repos_root
 from .exam_scorecard import (
     build_exam_report,
@@ -264,6 +265,15 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify_live(args: argparse.Namespace) -> int:
+    res = run_verify_live(
+        repos_root=Path(args.repos_root) if args.repos_root else None,
+        include_shell=not args.agent_only,
+    )
+    sys.stdout.write(json.dumps(res, indent=2) + "\n")
+    return 0 if res.get("ok") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-exam", description="Lane-agnostic SovWorks Deep Code & Live Throwaway Exam")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -284,6 +294,11 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("reports", nargs="+")
     p_cmp.add_argument("--json", action="store_true")
     p_cmp.set_defaults(func=_cmd_compare)
+
+    p_vl = sub.add_parser("verify-live", help="Run $0 deterministic post-merge PoC regression battery against a throwaway stack")
+    p_vl.add_argument("--repos-root", default=None)
+    p_vl.add_argument("--agent-only", action="store_true", help="Verify only throwaway sov-agent checks (skip sov-shell)")
+    p_vl.set_defaults(func=_cmd_verify_live)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
