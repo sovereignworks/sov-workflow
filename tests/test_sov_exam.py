@@ -162,7 +162,8 @@ class SovExamTests(unittest.TestCase):
         def fake_submit(agent_url, token, payload, **kw):
             seen_selectors.append(dict(payload["select"]))
             self.assertIs(payload.get("writable_workspace"), False)
-            if payload.get("workspace_repo") == "sov-canary":
+            self.assertEqual(payload.get("workspace_repos"), [{"repo": "demo-repo", "ref": "main"}])
+            if "Stage 2" in str(payload.get("prompt") or ""):
                 return {
                     "id": "c2",
                     "state": "done",

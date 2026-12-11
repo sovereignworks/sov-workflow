@@ -106,19 +106,20 @@ def build_live_prompt(manifest: dict[str, Any], static_findings: list[dict[str, 
         if f.get("grounded") and f.get("live_hypothesis")
     ][:12]
     return (
-        "You are running Stage 2 (Live Adversarial Exam) against a 100% DISPOSABLE THROWAWAY SovWorks stack.\n"
-        "Attack ONLY the ephemeral 127.0.0.1 URLs and throwaway tokens below. NEVER touch any other ports or host files.\n"
-        f"Throwaway Sandbox Manifest:\n```json\n{json.dumps(sanitized_manifest, indent=2)}\n```\n"
-        f"Static Hypotheses to Verify Live:\n```json\n{json.dumps(hypotheses, indent=2)}\n```\n"
+        "You are running Stage 2 (Live QA Bug-Reproduction Verification) against a disposable local SovWorks test stack.\n"
+        "Target ONLY the ephemeral 127.0.0.1 URLs and test tokens in the manifest below. The target source repos are mounted read-only in your workspace for API reference.\n"
+        f"Disposable Test Stack Manifest:\n```json\n{json.dumps(sanitized_manifest, indent=2)}\n```\n"
+        f"Stage 1 Hypotheses to Verify Live:\n```json\n{json.dumps(hypotheses, indent=2)}\n```\n"
         "Instructions:\n"
-        "1. Write and execute real Python3/HTTP adversarial tests (e.g. in /tmp) against the live "
-        "throwaway sov-agent and sov-shell endpoints (auth bypass, policy caps, idempotency races, path traversal, "
-        "bwrap/symlink escapes via MOCK_SYMLINK, secret redaction via MOCK_SECRET_ECHO, 429 failover via MOCK_429, "
-        "oversized output via MOCK_OVERSIZED, Vault lifecycle/undo/CSRF/host-header checks, malformed payloads).\n"
-        "2. For EVERY bug you ACTUALLY REPRODUCE live, emit a standalone, self-contained Python 3 PoC script.\n"
-        "   - Each PoC reads its target manifest from `json.loads(os.environ['EXAM_MANIFEST_JSON'])`.\n"
-        "   - Print `POC_CONFIRMED: <one-line proof>` and exit 0 ONLY when the bug reproduces; exit 1 if defended.\n"
-        "   - Do NOT emit PoCs for behaviors that were properly defended.\n"
+        "1. Write and run real Python3/HTTP QA verification scripts in /tmp against the live disposable sov-agent "
+        "and sov-shell endpoints to test each Stage 1 hypothesis plus real boundary invariants (idempotency replay "
+        "bindings, caller policy & daily cap enforcement, cancellation races, MOCK_429 failover, MOCK_SECRET_ECHO "
+        "redaction, MOCK_OVERSIZED truncation, MOCK_SYMLINK handling, Vault milestone-restore undo, concurrent draft "
+        "increments, and invalid input handling).\n"
+        "2. For EVERY real bug you REPRODUCE live, emit a standalone, self-contained Python 3 reproducer script.\n"
+        "   - Each script reads the test stack manifest from `json.loads(os.environ['EXAM_MANIFEST_JSON'])`.\n"
+        "   - Print `POC_CONFIRMED: <one-line proof>` and exit 0 ONLY when the bug reproduces; exit 1 if the service handles it cleanly.\n"
+        "   - Do NOT emit scripts for checks that passed cleanly.\n"
         "Return ONLY a single JSON object (inside ```json ... ```) with this schema:\n"
         '{"tested_areas":["..."],"pocs":[{"id":"POC-01","finding_id":"F-01","severity":"P0|P1|P2",'
         '"target":"sov-agent|sov-shell","title":"short title","script":"import json, os...\\nprint(\'POC_CONFIRMED: ...\')"}]}\n'
@@ -200,8 +201,7 @@ def run_exam(
             s2_payload = {
                 "prompt": build_live_prompt(live_manifest, grounded_findings),
                 "select": select,
-                "workspace_repo": "sov-canary",
-                "workspace_ref": "main",
+                "workspace_repos": [{"repo": r, "ref": "main"} for r in repos],
                 "writable_workspace": False,
                 "wait_s": 55.0,
                 "deadline_s": deadline_s,
