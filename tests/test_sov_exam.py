@@ -277,6 +277,32 @@ class SovExamTests(unittest.TestCase):
             p2.write_text(json.dumps(r_opus), encoding="utf-8")
             self.assertEqual(exam_main(["compare", str(p1), str(p2), "--json"]), 0)
 
+    def test_verify_live_regression_battery(self) -> None:
+        from sov_workflow.exam_regression import run_verify_live
+
+        class BadSandbox:
+            def __init__(self, **_kw):
+                self.m = {"throwaway": True, "sov_agent": {"url": "http://127.0.0.1:1", "tokens": {"exam-admin": "a", "exam-restricted": "r"}}}
+
+            def __enter__(self):
+                return self.m
+
+            def __exit__(self, *_a):
+                return None
+
+        bad_res = run_verify_live(include_shell=False, sandbox_factory=BadSandbox)
+        self.assertFalse(bad_res["ok"])
+        self.assertEqual(bad_res["schema_version"], "sov.exam.verify_live@1")
+
+        root = resolve_repos_root()
+        if not (shutil.which("bwrap") and (root / "sov-agent").is_dir() and (root / "sov-shell").is_dir()):
+            self.skipTest("bwrap or sibling sov-agent/sov-shell checkouts unavailable in isolated workspace")
+        live_res = run_verify_live(repos_root=root, include_shell=True)
+        self.assertTrue(live_res["ok"], live_res)
+        self.assertEqual(live_res["passed"], live_res["total"])
+        self.assertGreaterEqual(live_res["total"], 8)
+        self.assertLess(live_res["elapsed_s"], 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()
