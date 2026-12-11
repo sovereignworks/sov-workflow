@@ -298,6 +298,11 @@ class ExamSandbox:
         os.chmod(root, 0o700)
         self.root = root
         try:
+            agent_repo = self.repos_root / "sov-agent"
+            if not agent_repo.is_dir():
+                raise FileNotFoundError(f"missing_sibling_repo:sov-agent:{agent_repo}")
+            if self.start_shell and not (self.repos_root / "sov-shell").is_dir():
+                raise FileNotFoundError(f"missing_sibling_repo:sov-shell:{self.repos_root / 'sov-shell'}")
             mirrors_dir = root / "mirrors"
             mirrors_dir.mkdir(parents=True, exist_ok=True)
             _init_local_bare_repo(mirrors_dir, "exam-canary")

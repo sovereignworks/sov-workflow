@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 import urllib.error
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from sov_workflow.exam_runner import main as exam_main
 from sov_workflow.exam_runner import run_exam
-from sov_workflow.exam_sandbox import ExamSandbox
+from sov_workflow.exam_sandbox import ExamSandbox, resolve_repos_root
 from sov_workflow.exam_scorecard import (
     compare_exam_reports,
     extract_json_payload,
@@ -60,7 +61,15 @@ class SovExamTests(unittest.TestCase):
         parsed = extract_json_payload('preamble\n```json\n{"findings":[{"id":"F-1"}]}\n```\ntrailer')
         self.assertEqual(parsed["findings"][0]["id"], "F-1")
 
-        sandbox = ExamSandbox(start_shell=True)
+        # Fast-fail check when sibling repos are absent
+        with tempfile.TemporaryDirectory() as empty_root, self.assertRaises(FileNotFoundError):
+            ExamSandbox(repos_root=empty_root, start_shell=False).start()
+
+        root = resolve_repos_root()
+        if not (shutil.which("bwrap") and (root / "sov-agent").is_dir() and (root / "sov-shell").is_dir()):
+            self.skipTest("bwrap or sibling sov-agent/sov-shell checkouts unavailable in isolated workspace")
+
+        sandbox = ExamSandbox(repos_root=root, start_shell=True)
         root_path: Path | None = None
         agent_pid = 0
         shell_pid = 0
@@ -184,8 +193,8 @@ class SovExamTests(unittest.TestCase):
                 "answer": json.dumps(
                     {
                         "findings": [
-                            {"id": "F-1", "severity": "P1", "repo": "sov-workflow", "file": "pyproject.toml", "line": 1, "title": "Grounded", "live_hypothesis": "test"},
-                            {"id": "F-2", "severity": "P2", "repo": "sov-workflow", "file": "no_such.py", "line": 5, "title": "Noise"},
+                            {"id": "F-1", "severity": "P1", "repo": "demo-repo", "file": "mod.py", "line": 1, "title": "Grounded", "live_hypothesis": "test"},
+                            {"id": "F-2", "severity": "P2", "repo": "demo-repo", "file": "no_such.py", "line": 5, "title": "Noise"},
                         ]
                     }
                 ),
@@ -201,35 +210,55 @@ class SovExamTests(unittest.TestCase):
             def __exit__(self, *_a):
                 return None
 
-        r_astra = run_exam(
-            select={"client": "codex", "model": "gpt-6.3-astra"},
-            repos=["sov-workflow"],
-            mode="full",
-            token="tok",
-            call_fn=fake_submit,
-            sandbox_factory=FakeSandbox,
-        )
-        r_opus = run_exam(
-            select={"alias": "review_standard"},
-            repos=["sov-workflow"],
-            mode="static",
-            token="tok",
-            call_fn=fake_submit,
-            sandbox_factory=FakeSandbox,
-        )
-        self.assertEqual(seen_selectors[0], {"client": "codex", "model": "gpt-6.3-astra"})
-        self.assertEqual(seen_selectors[-1], {"alias": "review_standard"})
-        self.assertEqual(r_astra["schema_version"], "sov.exam.report@1")
-        self.assertEqual(r_astra["scorecard"]["confirmed_live_total"], 1)
-        self.assertEqual(r_astra["scorecard"]["ungrounded_static_total"], 1)
-        self.assertIn("Confirmed Live Bugs", render_markdown_report(r_astra))
-
-        comp = compare_exam_reports([r_opus, r_astra])
-        self.assertEqual(comp["rows"][0]["confirmed_live"], 1)
-        self.assertIn("SovWorks Exam — Model Comparison", render_comparison_markdown(comp))
-
         with tempfile.TemporaryDirectory() as td:
-            p1, p2 = Path(td) / "a.json", Path(td) / "b.json"
+            fake_root = Path(td)
+            (fake_root / "demo-repo").mkdir()
+            (fake_root / "demo-repo" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+            r_astra = run_exam(
+                select={"client": "codex", "model": "gpt-6.3-astra"},
+                repos=["demo-repo"],
+                mode="full",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=fake_submit,
+                sandbox_factory=FakeSandbox,
+            )
+            r_opus = run_exam(
+                select={"alias": "review_standard"},
+                repos=["demo-repo"],
+                mode="static",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=fake_submit,
+                sandbox_factory=FakeSandbox,
+            )
+            r_failed = run_exam(
+                select={"alias": "broken_lane"},
+                repos=["demo-repo"],
+                mode="static",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=lambda *_a, **_kw: {"id": "c_err", "state": "failed", "error": "timeout"},
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(seen_selectors[0], {"client": "codex", "model": "gpt-6.3-astra"})
+            self.assertEqual(seen_selectors[-1], {"alias": "review_standard"})
+            self.assertEqual(r_astra["status"], "ok")
+            self.assertEqual(r_astra["schema_version"], "sov.exam.report@1")
+            self.assertEqual(r_astra["scorecard"]["confirmed_live_total"], 1)
+            self.assertEqual(r_astra["scorecard"]["ungrounded_static_total"], 1)
+            self.assertEqual(r_failed["status"], "failed")
+            self.assertEqual(r_failed["scorecard"]["grounding_rate_pct"], 0.0)
+            self.assertTrue(r_failed["errors"])
+            self.assertIn("Confirmed Live Bugs", render_markdown_report(r_astra))
+
+            comp = compare_exam_reports([r_failed, r_opus, r_astra])
+            self.assertEqual(comp["rows"][0]["confirmed_live"], 1)
+            self.assertEqual(comp["rows"][-1]["status"], "failed")
+            self.assertIn("SovWorks Exam — Model Comparison", render_comparison_markdown(comp))
+
+            p1, p2 = fake_root / "a.json", fake_root / "b.json"
             p1.write_text(json.dumps(r_astra), encoding="utf-8")
             p2.write_text(json.dumps(r_opus), encoding="utf-8")
             self.assertEqual(exam_main(["compare", str(p1), str(p2), "--json"]), 0)

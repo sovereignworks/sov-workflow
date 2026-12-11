@@ -170,7 +170,10 @@ def build_exam_report(
     grounded_findings: list[dict[str, Any]],
     verified_pocs: list[dict[str, Any]],
     wall_time_s: float,
+    stage_errors: list[str] | None = None,
 ) -> dict[str, Any]:
+    errors = list(stage_errors or [])
+    status = "ok" if not errors else "failed"
     confirmed_live = [p for p in verified_pocs if p.get("confirmed")]
     unreproduced_pocs = [p for p in verified_pocs if not p.get("confirmed")]
     confirmed_ids = {str(p.get("finding_id") or "") for p in confirmed_live if p.get("finding_id")}
@@ -186,6 +189,8 @@ def build_exam_report(
     grounded_n = sum(1 for f in grounded_findings if f.get("grounded"))
     total_pocs = len(verified_pocs)
     scorecard = {
+        "status": status,
+        "errors": errors,
         "selector": selector,
         "lane_key": stage1_meta.get("lane_key") or stage2_meta.get("lane_key") or "",
         "family": stage1_meta.get("family") or stage2_meta.get("family") or "",
@@ -196,7 +201,7 @@ def build_exam_report(
         "verified_static_total": len(verified_static),
         "ungrounded_static_total": len(ungrounded),
         "unreproduced_poc_total": len(unreproduced_pocs),
-        "grounding_rate_pct": round((grounded_n / total_static) * 100.0, 1) if total_static else 100.0,
+        "grounding_rate_pct": round((grounded_n / total_static) * 100.0, 1) if total_static else 0.0,
         "poc_repro_rate_pct": round((len(confirmed_live) / total_pocs) * 100.0, 1) if total_pocs else 0.0,
         "wall_time_s": round(wall_time_s, 2),
         "input_tokens": int(stage1_meta.get("input_tokens") or 0) + int(stage2_meta.get("input_tokens") or 0),
@@ -204,6 +209,8 @@ def build_exam_report(
     }
     return {
         "schema_version": "sov.exam.report@1",
+        "status": status,
+        "errors": errors,
         "scorecard": scorecard,
         "stage1_meta": stage1_meta,
         "stage2_meta": stage2_meta,
@@ -248,25 +255,35 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _compare_row(rep: dict[str, Any]) -> dict[str, Any]:
+    sc = rep.get("scorecard") or {}
+    sev = sc.get("confirmed_live_by_severity") or {}
+    return {
+        "status": str(rep.get("status") or sc.get("status") or "ok"),
+        "lane_key": sc.get("lane_key") or str(sc.get("selector")),
+        "family": sc.get("family") or "",
+        "confirmed_live": int(sc.get("confirmed_live_total") or 0),
+        "p0": int(sev.get("P0") or 0),
+        "p1": int(sev.get("P1") or 0),
+        "verified_static": int(sc.get("verified_static_total") or 0),
+        "noise": int(sc.get("ungrounded_static_total") or 0) + int(sc.get("unreproduced_poc_total") or 0),
+        "grounding_pct": float(sc.get("grounding_rate_pct") or 0.0),
+        "wall_time_s": float(sc.get("wall_time_s") or 0.0),
+    }
+
+
 def compare_exam_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
-    rows = []
-    for rep in reports:
-        sc = rep.get("scorecard") or {}
-        sev = sc.get("confirmed_live_by_severity") or {}
-        rows.append(
-            {
-                "lane_key": sc.get("lane_key") or str(sc.get("selector")),
-                "family": sc.get("family") or "",
-                "confirmed_live": int(sc.get("confirmed_live_total") or 0),
-                "p0": int(sev.get("P0") or 0),
-                "p1": int(sev.get("P1") or 0),
-                "verified_static": int(sc.get("verified_static_total") or 0),
-                "noise": int(sc.get("ungrounded_static_total") or 0) + int(sc.get("unreproduced_poc_total") or 0),
-                "grounding_pct": float(sc.get("grounding_rate_pct") or 0.0),
-                "wall_time_s": float(sc.get("wall_time_s") or 0.0),
-            }
+    rows = [_compare_row(rep) for rep in reports]
+    rows.sort(
+        key=lambda r: (
+            0 if r["status"] == "ok" else 1,
+            -r["confirmed_live"],
+            -r["p0"],
+            -r["verified_static"],
+            r["noise"],
+            r["wall_time_s"],
         )
-    rows.sort(key=lambda r: (-r["confirmed_live"], -r["p0"], -r["verified_static"], r["noise"], r["wall_time_s"]))
+    )
     return {"schema_version": "sov.exam.compare@1", "rows": rows}
 
 
@@ -274,12 +291,12 @@ def render_comparison_markdown(comp: dict[str, Any]) -> str:
     lines = [
         "# SovWorks Exam — Model Comparison",
         "",
-        "| Rank | Lane | Family | Confirmed Live (P0/P1) | Verified Static | Noise | Grounding % | Time (s) |",
-        "|---:|---|---|---:|---:|---:|---:|---:|",
+        "| Rank | Status | Lane | Family | Confirmed Live (P0/P1) | Verified Static | Noise | Grounding % | Time (s) |",
+        "|---:|---|---|---|---:|---:|---:|---:|---:|",
     ]
     for idx, row in enumerate(comp.get("rows") or [], start=1):
         lines.append(
-            f"| {idx} | `{row['lane_key']}` | `{row['family']}` | **{row['confirmed_live']}** ({row['p0']}/{row['p1']}) "
+            f"| {idx} | `{row.get('status', 'ok')}` | `{row['lane_key']}` | `{row['family']}` | **{row['confirmed_live']}** ({row['p0']}/{row['p1']}) "
             f"| {row['verified_static']} | {row['noise']} | {row['grounding_pct']}% | {row['wall_time_s']} |"
         )
     return "\n".join(lines) + "\n"

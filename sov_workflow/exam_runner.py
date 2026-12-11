@@ -69,7 +69,7 @@ def submit_agent_call(
         data = json.loads(resp.read().decode("utf-8"))
     call_id = str(data.get("id") or "")
     deadline = time.monotonic() + poll_timeout_s
-    while data.get("state") == "running" and call_id and time.monotonic() < deadline:
+    while data.get("state") in ("queued", "running") and call_id and time.monotonic() < deadline:
         time.sleep(2.0)
         get_req = urllib.request.Request(f"{agent_url.rstrip('/')}/v1/calls/{call_id}", headers={"Authorization": f"Bearer {token}"})
         with opener.open(get_req, timeout=30.0) as resp:
@@ -138,6 +138,21 @@ def _meta_from_call(call: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _stage_error(stage: str, call: dict[str, Any], parsed: dict[str, Any], required_key: str) -> str | None:
+    st = str(call.get("state") or "unknown")
+    if st != "done":
+        err = str(call.get("error") or "").strip()
+        return f"{stage}_call_not_done:{st}" + (f":{err[:180]}" if err else "")
+    if not isinstance(parsed.get(required_key), list):
+        return f"{stage}_malformed_json_missing_{required_key}"
+    return None
+
+
+def _extract_dict_list(parsed: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    val = parsed.get(key)
+    return [x for x in val if isinstance(x, dict)] if isinstance(val, list) else []
+
+
 def run_exam(
     *,
     select: dict[str, Any],
@@ -156,6 +171,7 @@ def run_exam(
     tok = token if token is not None else load_agent_token()
     stage1_meta: dict[str, Any] = {}
     stage2_meta: dict[str, Any] = {}
+    stage_errors: list[str] = []
     grounded_findings: list[dict[str, Any]] = []
     verified_pocs: list[dict[str, Any]] = []
 
@@ -171,9 +187,9 @@ def run_exam(
         s1_call = submit(agent_url, tok, s1_payload, poll_timeout_s=deadline_s + 30.0)
         stage1_meta = _meta_from_call(s1_call)
         s1_parsed = extract_json_payload(str(s1_call.get("answer") or ""))
-        raw_val = s1_parsed.get("findings")
-        raw_findings: list[dict[str, Any]] = [x for x in raw_val if isinstance(x, dict)] if isinstance(raw_val, list) else []
-        grounded_findings = verify_grounding(raw_findings, root)
+        if err1 := _stage_error("stage1", s1_call, s1_parsed, "findings"):
+            stage_errors.append(err1)
+        grounded_findings = verify_grounding(_extract_dict_list(s1_parsed, "findings"), root)
 
     raw_pocs: list[dict[str, Any]] = []
     if mode in ("live", "full"):
@@ -190,8 +206,9 @@ def run_exam(
             s2_call = submit(agent_url, tok, s2_payload, poll_timeout_s=deadline_s + 30.0)
             stage2_meta = _meta_from_call(s2_call)
             s2_parsed = extract_json_payload(str(s2_call.get("answer") or ""))
-            if isinstance(s2_parsed.get("pocs"), list):
-                raw_pocs = [p for p in s2_parsed["pocs"] if isinstance(p, dict)]
+            if err2 := _stage_error("stage2", s2_call, s2_parsed, "pocs"):
+                stage_errors.append(err2)
+            raw_pocs = _extract_dict_list(s2_parsed, "pocs")
 
         if raw_pocs:
             with sandbox_factory(repos_root=root, start_shell=True) as verify_manifest:
@@ -206,6 +223,7 @@ def run_exam(
         grounded_findings=grounded_findings,
         verified_pocs=verified_pocs,
         wall_time_s=time.monotonic() - t0,
+        stage_errors=stage_errors,
     )
 
 
@@ -233,7 +251,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.out_md:
         Path(args.out_md).write_text(md, encoding="utf-8")
     sys.stdout.write(md)
-    return 0
+    return 0 if report.get("status") == "ok" else 1
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
