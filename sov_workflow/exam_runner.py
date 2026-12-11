@@ -111,7 +111,7 @@ def build_live_prompt(manifest: dict[str, Any], static_findings: list[dict[str, 
         f"Throwaway Sandbox Manifest:\n```json\n{json.dumps(sanitized_manifest, indent=2)}\n```\n"
         f"Static Hypotheses to Verify Live:\n```json\n{json.dumps(hypotheses, indent=2)}\n```\n"
         "Instructions:\n"
-        "1. Write and execute real Python3/HTTP adversarial tests from this scratch workspace against the live "
+        "1. Write and execute real Python3/HTTP adversarial tests (e.g. in /tmp) against the live "
         "throwaway sov-agent and sov-shell endpoints (auth bypass, policy caps, idempotency races, path traversal, "
         "bwrap/symlink escapes via MOCK_SYMLINK, secret redaction via MOCK_SECRET_ECHO, 429 failover via MOCK_429, "
         "oversized output via MOCK_OVERSIZED, Vault lifecycle/undo/CSRF/host-header checks, malformed payloads).\n"
@@ -202,7 +202,7 @@ def run_exam(
                 "select": select,
                 "workspace_repo": "sov-canary",
                 "workspace_ref": "main",
-                "writable_workspace": True,
+                "writable_workspace": False,
                 "wait_s": 55.0,
                 "deadline_s": deadline_s,
             }
