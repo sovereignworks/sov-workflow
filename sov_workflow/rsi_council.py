@@ -33,26 +33,22 @@ from .rsi_dossier import (
 DEFAULT_CHAIR: dict[str, Any] = {"client": "codex", "model": "gpt-6.3-astra"}
 DEFAULT_VETO: dict[str, Any] = {"client": "claude", "model": "claude-opus-5-5"}
 DEFAULT_BREAKER: dict[str, Any] = {"family": "xai"}
-_PATCH_PATH_RE = re.compile(r"(?m)^(?:diff --git a/(.+?) b/(.+?)|(?:\+\+\+|---) [ab]/(.+?))$")
+_MAX_PATCH_CHARS = 24_000
 _FORBIDDEN_PATCH_RE = re.compile(
     r"(?m)^(?:(?:new file |new |old )?mode 120000|rename (?:from|to) |copy (?:from|to) |GIT binary patch)"
 )
 _FORBIDDEN_DIRS = frozenset({".git", ".github", ".sovworks"})
 
 
-def _validate_patch_paths(patch_text: str) -> str | None:
-    if not patch_text.strip():
-        return "empty_workspace_patch"
-    if _FORBIDDEN_PATCH_RE.search(patch_text):
-        return "forbidden_symlink_or_rename_in_patch"
-    for match in _PATCH_PATH_RE.finditer(patch_text):
-        for raw in match.groups():
-            if not raw or raw == "/dev/null":
-                continue
-            parts = [p for p in raw.replace("\\", "/").split("/") if p]
-            if raw.startswith("/") or ".." in parts or any(p in _FORBIDDEN_DIRS for p in parts):
-                return f"forbidden_patch_path:{raw}"
-    return None
+def _check_patch_paths_git(patch_file: Path, cwd: Path, env: dict[str, str]) -> str | None:
+    proc = subprocess.run(["git", "apply", "--numstat", "-z", str(patch_file)], cwd=cwd, env=env, capture_output=True, text=True, timeout=15.0, check=False)
+    if proc.returncode != 0:
+        return f"git_numstat_failed:{(proc.stderr or proc.stdout)[-200:]}"
+    paths = [tok.split("\t", 2)[2] for tok in proc.stdout.split("\x00") if "\t" in tok and len(tok.split("\t", 2)) == 3]
+    if not paths:
+        return "empty_patch_numstat"
+    bad = next((r for r in paths if r.startswith("/") or ".." in r.replace("\\", "/").split("/") or any(p in _FORBIDDEN_DIRS for p in r.replace("\\", "/").split("/"))), None)
+    return f"forbidden_patch_path:{bad}" if bad else None
 
 
 def _run_subprocess(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> tuple[int, str]:
@@ -61,6 +57,22 @@ def _run_subprocess(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: f
         return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     except subprocess.TimeoutExpired:
         return 124, f"timeout_after_{int(timeout_s)}s"
+
+
+def _prep_isolated_clones(root_tmp: Path, repo_dir: Path, verify_script: str, patch_text: str) -> tuple[Path, Path, Path, Path, dict[str, str], dict[str, str]]:
+    red_dir, grn_dir, red_tmp, grn_tmp = root_tmp / "red_base", root_tmp / "green_patched", root_tmp / "red_tmp", root_tmp / "green_tmp"
+    for d in (red_tmp, grn_tmp):
+        d.mkdir()
+    for dst in (red_dir, grn_dir):
+        shutil.copytree(repo_dir, dst, ignore=shutil.ignore_patterns(".git", "__pycache__", ".venv", "venv"))
+    script_p, patch_p = root_tmp / "verify_poc.py", root_tmp / "candidate.patch"
+    script_p.write_text(verify_script, encoding="utf-8")
+    patch_p.write_text(patch_text, encoding="utf-8")
+    red_env, grn_env = (
+        {**os.environ, "RSI_REPO_DIR": str(red_dir), "TMPDIR": str(red_tmp), "PYTHONDONTWRITEBYTECODE": "1"},
+        {**os.environ, "RSI_REPO_DIR": str(grn_dir), "TMPDIR": str(grn_tmp), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    return red_dir, grn_dir, script_p, patch_p, red_env, grn_env
 
 
 def verify_lane_a_candidate(
@@ -72,28 +84,26 @@ def verify_lane_a_candidate(
     python_bin: str = sys.executable,
     timeout_s: float = 90.0,
 ) -> dict[str, Any]:
-    """Deterministically prove Red->Green + immutable repo gates inside a disposable temp clone."""
-    if err := _validate_patch_paths(patch_text):
-        return {"ok": False, "stage": "patch_guard", "detail": err}
-    if not verify_script.strip():
-        return {"ok": False, "stage": "missing_verify_script", "detail": "verify_script_empty"}
+    """Deterministically prove Red->Green (isolated clones) + required immutable repo gates."""
+    if not patch_text.strip() or len(patch_text) > _MAX_PATCH_CHARS or _FORBIDDEN_PATCH_RE.search(patch_text):
+        return {"ok": False, "stage": "patch_guard", "detail": "empty_oversized_or_forbidden_patch"}
+    if not verify_script.strip() or not gate_cmds:
+        return {"ok": False, "stage": "missing_verify_script" if not verify_script.strip() else "missing_repo_gates", "detail": "verify_script_and_gate_cmds_required"}
     with tempfile.TemporaryDirectory(prefix="sov-rsi-") as tmp:
-        clone, script_p, patch_p = Path(tmp) / repo_dir.name, Path(tmp) / "verify_poc.py", Path(tmp) / "candidate.patch"
-        shutil.copytree(repo_dir, clone, ignore=shutil.ignore_patterns(".git", "__pycache__", ".venv", "venv"))
-        script_p.write_text(verify_script, encoding="utf-8")
-        patch_p.write_text(patch_text, encoding="utf-8")
-        env = {**os.environ, "RSI_REPO_DIR": str(clone), "TMPDIR": str(tmp), "PYTHONDONTWRITEBYTECODE": "1"}
-        red_rc, red_out = _run_subprocess([python_bin, str(script_p)], clone, env, timeout_s)
+        red_dir, grn_dir, script_p, patch_p, red_env, grn_env = _prep_isolated_clones(Path(tmp), repo_dir, verify_script, patch_text)
+        if p_err := _check_patch_paths_git(patch_p, grn_dir, grn_env):
+            return {"ok": False, "stage": "patch_guard", "detail": p_err}
+        red_rc, red_out = _run_subprocess([python_bin, str(script_p)], red_dir, red_env, timeout_s)
         if red_rc == 0:
             return {"ok": False, "stage": "red_not_reproduced", "red_rc": 0, "detail": red_out[-400:]}
-        ap_rc, ap_out = _run_subprocess(["git", "apply", "--whitespace=nowarn", str(patch_p)], clone, env, 30.0)
+        ap_rc, ap_out = _run_subprocess(["git", "apply", "--whitespace=nowarn", str(patch_p)], grn_dir, grn_env, 30.0)
         if ap_rc != 0:
             return {"ok": False, "stage": "git_apply_failed", "red_rc": red_rc, "detail": ap_out[-400:]}
-        green_rc, green_out = _run_subprocess([python_bin, str(script_p)], clone, env, timeout_s)
+        green_rc, green_out = _run_subprocess([python_bin, str(script_p)], grn_dir, grn_env, timeout_s)
         if green_rc != 0:
             return {"ok": False, "stage": "green_failed", "red_rc": red_rc, "green_rc": green_rc, "detail": green_out[-400:]}
-        for cmd in gate_cmds or []:
-            g_rc, g_out = _run_subprocess(cmd, clone, env, timeout_s)
+        for cmd in gate_cmds:
+            g_rc, g_out = _run_subprocess(cmd, grn_dir, grn_env, timeout_s)
             if g_rc != 0:
                 return {"ok": False, "stage": "repo_gate_failed", "red_rc": red_rc, "green_rc": 0, "gates_ok": False, "detail": f"{cmd[0]}:{g_out[-400:]}"}
         add_l, del_l = (
@@ -109,8 +119,7 @@ def _agent_json(
     token: str,
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    res = submit(agent_url, token, payload)
-    return res, extract_json_payload(str(res.get("answer") or ""))
+    return (res := submit(agent_url, token, payload)), extract_json_payload(str(res.get("answer") or ""))
 
 
 def _call_advisors_parallel(
@@ -118,16 +127,15 @@ def _call_advisors_parallel(
     submit: Callable[[str, str, dict[str, Any]], dict[str, Any]],
     agent_url: str,
     token: str,
-    repos: list[str],
+    ws_fields: dict[str, Any],
     veto_prompt: str,
     breaker_prompt: str,
     veto_select: dict[str, Any],
     breaker_select: dict[str, Any],
     deadline_s: float,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    ws = [{"repo": r, "ref": "main"} for r in repos]
-    v_pl = {"prompt": veto_prompt, "select": veto_select, "workspace_repos": ws, "writable_workspace": False, "wait_s": 55.0, "deadline_s": int(deadline_s)}
-    b_pl = {"prompt": breaker_prompt, "select": breaker_select, "workspace_repos": ws, "writable_workspace": False, "wait_s": 55.0, "deadline_s": int(deadline_s)}
+    base = {**ws_fields, "writable_workspace": False, "wait_s": 55.0, "deadline_s": int(deadline_s)}
+    v_pl, b_pl = {**base, "prompt": veto_prompt, "select": veto_select}, {**base, "prompt": breaker_prompt, "select": breaker_select}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         fv, fb = pool.submit(_agent_json, submit, agent_url, token, v_pl), pool.submit(_agent_json, submit, agent_url, token, b_pl)
         return fv.result()[1], fb.result()[1]
@@ -164,7 +172,7 @@ def _process_lane_a(
     ver = verify_lane_a_candidate(repo_dir=root / repo, patch_text=patch_text, verify_script=verify_script, gate_cmds=gate_cmds_by_repo.get(repo, []), python_bin=python_bin)
     if not ver["ok"]:
         return None, _veto_entry("lane_a", title, str(ver["stage"]), str(ver.get("detail", "")))
-    opus, brk = _call_advisors_parallel(submit=submit, agent_url=agent_url, token=token, repos=repos, veto_prompt=build_veto_prompt(target=target, diff_text=patch_text, verification=ver, mission=mission), breaker_prompt=build_breaker_prompt(target=target, diff_text=patch_text, verification=ver), veto_select=veto_select, breaker_select=breaker_select, deadline_s=deadline_s)
+    opus, brk = _call_advisors_parallel(submit=submit, agent_url=agent_url, token=token, ws_fields={"workspace_repo": repo, "workspace_ref": "main", "workspace_patch": patch_text}, veto_prompt=build_veto_prompt(target=target, diff_text=patch_text, verification=ver, mission=mission), breaker_prompt=build_breaker_prompt(target=target, diff_text=patch_text, verification=ver), veto_select=veto_select, breaker_select=breaker_select, deadline_s=deadline_s)
     o_v, b_v = str(opus.get("verdict", "VETO")).upper(), str(brk.get("verdict", "BREAK")).upper()
     if (o_v, b_v) != ("APPROVE", "PASS"):
         return None, _veto_entry("lane_a", title, "council_veto", f"opus={o_v} ({opus.get('rationale', '')}) | breaker={b_v} ({brk.get('rationale', '')})")
@@ -181,8 +189,9 @@ def _score_extensions(
         eid, title = str(ext.get("id") or ""), str(ext.get("title") or "")
         o_r, b_r = o_map.get(eid, {}), b_map.get(eid, {})
         ov, bv = str(o_r.get("verdict") or "veto").lower(), str(b_r.get("verdict") or "veto").lower()
-        if "veto" in (ov, bv) or "endorse" not in (ov, bv):
-            vetoed.append(_veto_entry("lane_b", title or eid, "extension_veto", f"opus={ov} ({o_r.get('rationale', '')}) | breaker={bv} ({b_r.get('rationale', '')})"))
+        if (ov, bv) != ("endorse", "endorse"):
+            st = "extension_veto" if "veto" in (ov, bv) else "needs_revision"
+            vetoed.append(_veto_entry("lane_b", title or eid, st, f"opus={ov} ({o_r.get('rationale', '')}) | breaker={bv} ({b_r.get('rationale', '')})"))
             continue
         score = round((float(o_r.get("score") or 5) + float(b_r.get("score") or 5)) / 2.0, 1)
         endorsed.append({**ext, "opus_verdict": ov, "opus_rationale": str(o_r.get("rationale") or ""), "breaker_verdict": bv, "breaker_rationale": str(b_r.get("rationale") or ""), "combined_score": score})
@@ -204,9 +213,11 @@ def _process_lane_b(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not extensions:
         return [], []
-    o_parsed, b_parsed = _call_advisors_parallel(submit=submit, agent_url=agent_url, token=token, repos=repos, veto_prompt=build_extension_review_prompt(role="simplicity", extensions=extensions, mission=mission, research_brief=research_brief), breaker_prompt=build_extension_review_prompt(role="breaker", extensions=extensions, mission=mission, research_brief=research_brief), veto_select=veto_select, breaker_select=breaker_select, deadline_s=deadline_s)
-    o_map = {str(r.get("id")): r for r in (o_parsed.get("reviews") or []) if isinstance(r, dict)}
-    b_map = {str(r.get("id")): r for r in (b_parsed.get("reviews") or []) if isinstance(r, dict)}
+    o_parsed, b_parsed = _call_advisors_parallel(submit=submit, agent_url=agent_url, token=token, ws_fields={"workspace_repos": [{"repo": r, "ref": "main"} for r in repos]}, veto_prompt=build_extension_review_prompt(role="simplicity", extensions=extensions, mission=mission, research_brief=research_brief), breaker_prompt=build_extension_review_prompt(role="breaker", extensions=extensions, mission=mission, research_brief=research_brief), veto_select=veto_select, breaker_select=breaker_select, deadline_s=deadline_s)
+    o_map, b_map = (
+        {str(r.get("id")): r for r in (o_parsed.get("reviews") or []) if isinstance(r, dict)},
+        {str(r.get("id")): r for r in (b_parsed.get("reviews") or []) if isinstance(r, dict)},
+    )
     return _score_extensions(extensions, o_map, b_map)
 
 
@@ -357,13 +368,15 @@ def main(argv: list[str] | None = None) -> int:
     for flag, opts in _CLI_FLAGS:
         r.add_argument(flag, **opts)
     args = p.parse_args(argv)
-    gates: dict[str, list[list[str]]] = {}
+    repo_list = [x.strip() for x in args.repos.split(",") if x.strip()]
+    raw_gates: dict[str, list[list[str]]] = {}
     for entry in args.gate_cmd:
         if "=" in entry:
             rk, cmd_s = entry.split("=", 1)
-            gates.setdefault(rk.strip(), []).append(shlex.split(cmd_s))
+            raw_gates.setdefault(rk.strip(), []).append(shlex.split(cmd_s))
+    gates = {rk: raw_gates.get(rk) or [[args.python_bin, "-m", "pytest", "-q"]] for rk in repo_list}
     brief = Path(args.research_brief_file).read_text(encoding="utf-8") if args.research_brief_file else ""
-    dossier = run_rsi_council(repos=[x.strip() for x in args.repos.split(",") if x.strip()], mission=args.mission, max_cycles=args.max_cycles, empty_cycle_limit=args.empty_cycle_limit, chair_select=json.loads(args.chair_select), veto_select=json.loads(args.veto_select), breaker_select=json.loads(args.breaker_select), research_brief=brief, use_live_sandbox=args.live_sandbox, gate_cmds_by_repo=gates, out_dir=Path(args.out_dir) if args.out_dir else None, agent_url=args.agent_url, token_file=args.agent_token_file, repos_root=Path(args.repos_root) if args.repos_root else None, python_bin=args.python_bin, deadline_s=args.deadline_s)
+    dossier = run_rsi_council(repos=repo_list, mission=args.mission, max_cycles=args.max_cycles, empty_cycle_limit=args.empty_cycle_limit, chair_select=json.loads(args.chair_select), veto_select=json.loads(args.veto_select), breaker_select=json.loads(args.breaker_select), research_brief=brief, use_live_sandbox=args.live_sandbox, gate_cmds_by_repo=gates, out_dir=Path(args.out_dir) if args.out_dir else None, agent_url=args.agent_url, token_file=args.agent_token_file, repos_root=Path(args.repos_root) if args.repos_root else None, python_bin=args.python_bin, deadline_s=args.deadline_s)
     print(render_morning_dossier(dossier))
     return 0
 

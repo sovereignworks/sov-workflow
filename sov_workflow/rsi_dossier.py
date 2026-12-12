@@ -78,7 +78,7 @@ def build_veto_prompt(
             f"Deterministic Verification: ok={verification.get('ok')} red_rc={verification.get('red_rc')} "
             f"green_rc={verification.get('green_rc')} gates_ok={verification.get('gates_ok')} "
             f"diff_stat={verification.get('diff_stat')}",
-            f"Patch:\n```diff\n{diff_text[:4500]}\n```",
+            f"Patch:\n```diff\n{diff_text}\n```",
             "VETO any speculative abstraction, YAGNI feature creep, code-golf, or weak/tautological test.",
             "APPROVE only tight, readable, high-value fixes or clear improvements with honest Red->Green proof.",
             'Return ONLY one ```json block:\n{"verdict":"APPROVE|VETO","rationale":"concise reason","bloat_flags":[]}',
@@ -98,7 +98,7 @@ def build_breaker_prompt(
             f"Candidate: {target.get('title')} in `{target.get('repo')}`",
             f"Verification: red_rc={verification.get('red_rc')} green_rc={verification.get('green_rc')} "
             f"gates_ok={verification.get('gates_ok')}",
-            f"Patch:\n```diff\n{diff_text[:4500]}\n```",
+            f"Patch:\n```diff\n{diff_text}\n```",
             "Inspect the mounted read-only workspace and hunt for regressions, edge cases, concurrency bugs, "
             "or scope/security holes introduced by this patch.",
             'Return ONLY one ```json block:\n{"verdict":"PASS|BREAK","rationale":"concise reason","findings":[]}',

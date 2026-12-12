@@ -58,11 +58,28 @@ class TestRsiCouncil(unittest.TestCase):
             self.assertIn("return a - b", (repo / "calc.py").read_text(encoding="utf-8"))
             self.assertEqual(set(Path("/tmp").glob("sov-rsi-*")), before_tmp)
 
+            # Empty gate_cmds MUST fail closed (never claim gates_ok=True with zero gates).
+            no_gates = verify_lane_a_candidate(repo_dir=repo, patch_text=_GOOD_PATCH, verify_script=_POC_SCRIPT, gate_cmds=[])
+            self.assertFalse(no_gates["ok"])
+            self.assertEqual(no_gates["stage"], "missing_repo_gates")
+
+            # Stateful script relying on files left by Red run MUST fail Green (isolated clones).
+            stateful_poc = "from pathlib import Path\np = Path('cache')\nexisted = p.exists()\np.touch()\nassert existed\n"
+            stateful = verify_lane_a_candidate(
+                repo_dir=repo,
+                patch_text=_GOOD_PATCH,
+                verify_script=stateful_poc,
+                gate_cmds=[[sys.executable, "-c", "pass"]],
+            )
+            self.assertFalse(stateful["ok"])
+            self.assertEqual(stateful["stage"], "green_failed")
+
             # Tautological script (passes on unpatched base) must be rejected.
             taut = verify_lane_a_candidate(
                 repo_dir=repo,
                 patch_text=_GOOD_PATCH,
                 verify_script="print('always ok')\n",
+                gate_cmds=[[sys.executable, "-c", "pass"]],
             )
             self.assertFalse(taut["ok"])
             self.assertEqual(taut["stage"], "red_not_reproduced")
@@ -77,14 +94,22 @@ class TestRsiCouncil(unittest.TestCase):
             self.assertFalse(bad_gate["ok"])
             self.assertEqual(bad_gate["stage"], "repo_gate_failed")
 
-            # Forbidden paths (.github, .., symlink mode 120000) fail closed.
+            # Forbidden paths (.github, git-quoted ".github", .., symlink mode 120000, oversized) fail closed.
+            quoted_github = 'diff --git "a/.github/evil.py" "b/.github/evil.py"\nnew file mode 100644\n--- /dev/null\n+++ "b/.github/evil.py"\n@@ -0,0 +1 @@\n+x = 1\n'
             for bad_patch in (
-                "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n",
-                "diff --git a/../escape.py b/../escape.py\n--- a/../escape.py\n+++ b/../escape.py\n",
+                "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -0,0 +1 @@\n+x: 1\n",
+                quoted_github,
+                "diff --git a/../escape.py b/../escape.py\n--- a/../escape.py\n+++ b/../escape.py\n@@ -0,0 +1 @@\n+x = 1\n",
                 "diff --git a/link b/link\nnew file mode 120000\n",
+                "+" + ("x" * 25_000),
             ):
-                guarded = verify_lane_a_candidate(repo_dir=repo, patch_text=bad_patch, verify_script=_POC_SCRIPT)
-                self.assertFalse(guarded["ok"])
+                guarded = verify_lane_a_candidate(
+                    repo_dir=repo,
+                    patch_text=bad_patch,
+                    verify_script=_POC_SCRIPT,
+                    gate_cmds=[[sys.executable, "-c", "pass"]],
+                )
+                self.assertFalse(guarded["ok"], bad_patch[:80])
                 self.assertEqual(guarded["stage"], "patch_guard")
 
     def test_council_two_lane_flow_opus_veto_and_breaker_gate(self) -> None:
@@ -113,6 +138,7 @@ class TestRsiCouncil(unittest.TestCase):
                                 "lane_b_extensions": [
                                     {"id": "B-01", "repo": "sov-shell", "title": "Export EPUB chapter validator", "value_prop": "Catches blank exports", "effort": "S", "risk": "low", "next_goal": "/goal Add EPUB validator", "research_refs": ["https://novelos.studio"]},
                                     {"id": "B-02", "repo": "sov-shell", "title": "Distributed Kubernetes mesh", "value_prop": "None for solo user", "effort": "L", "risk": "high", "next_goal": "/goal K8s", "research_refs": []},
+                                    {"id": "B-03", "repo": "sov-shell", "title": "Half-baked telemetry plugin", "value_prop": "Needs rework", "effort": "M", "risk": "medium", "next_goal": "/goal Telemetry", "research_refs": []},
                                 ],
                             }
                         ),
@@ -124,10 +150,15 @@ class TestRsiCouncil(unittest.TestCase):
                         "answer": json.dumps({"summary": "fixed add", "verify_script": _POC_SCRIPT}),
                     }
                 if "Simplicity & Anti-Bloat Veto Advisor" in prompt:
+                    # Advisors MUST mount the candidate patched repo read-only (never unpatched main).
+                    self.assertEqual(payload.get("workspace_repo"), "sov-shell")
+                    self.assertEqual(payload.get("workspace_patch"), _GOOD_PATCH)
+                    self.assertFalse(payload.get("writable_workspace"))
                     if "Speculative bloat" in prompt:
                         return {"state": "done", "answer": json.dumps({"verdict": "VETO", "rationale": "YAGNI bloat"})}
                     return {"state": "done", "answer": json.dumps({"verdict": "APPROVE", "rationale": "Tight 1-line bugfix"})}
                 if "Adversarial Breaker Advisor" in prompt:
+                    self.assertEqual(payload.get("workspace_patch"), _GOOD_PATCH)
                     return {"state": "done", "answer": json.dumps({"verdict": "PASS", "rationale": "No regressions"})}
                 if "lens of: Simplicity" in prompt:
                     return {
@@ -137,6 +168,7 @@ class TestRsiCouncil(unittest.TestCase):
                                 "reviews": [
                                     {"id": "B-01", "verdict": "endorse", "score": 9, "rationale": "High author value, tiny surface"},
                                     {"id": "B-02", "verdict": "veto", "score": 1, "rationale": "Massive solo-operator bloat"},
+                                    {"id": "B-03", "verdict": "endorse", "score": 7, "rationale": "Acceptable surface"},
                                 ]
                             }
                         ),
@@ -148,6 +180,7 @@ class TestRsiCouncil(unittest.TestCase):
                             "reviews": [
                                 {"id": "B-01", "verdict": "endorse", "score": 8, "rationale": "Low blast radius"},
                                 {"id": "B-02", "verdict": "veto", "score": 2, "rationale": "High operational risk"},
+                                {"id": "B-03", "verdict": "revise", "score": 5, "rationale": "Needs failure-mode tightening"},
                             ]
                         }
                     ),
@@ -158,6 +191,7 @@ class TestRsiCouncil(unittest.TestCase):
                 mission="Hunt real bugs and high-leverage extensions",
                 max_cycles=1,
                 research_fn=_research,
+                gate_cmds_by_repo={"sov-shell": [[sys.executable, "-c", "import calc; assert calc.add(1, 1) == 2"]]},
                 out_dir=out_dir,
                 token="dummy-tok",
                 repos_root=root,
@@ -170,7 +204,9 @@ class TestRsiCouncil(unittest.TestCase):
             self.assertEqual(dossier["summary"]["lane_b_endorsed_count"], 1)
             self.assertEqual(dossier["lane_b_extensions"][0]["id"], "B-01")
             self.assertEqual(dossier["lane_b_extensions"][0]["combined_score"], 8.5)
-            self.assertEqual(dossier["summary"]["vetoed_or_rejected_count"], 2)
+            # A-02 vetoed, B-02 vetoed, B-03 needs_revision (endorse+revise MUST NOT graduate)
+            self.assertEqual(dossier["summary"]["vetoed_or_rejected_count"], 3)
+            self.assertTrue(any(v["stage"] == "needs_revision" for v in dossier["vetoed_ledger"]))
             self.assertTrue((out_dir / "dossier.json").is_file())
             self.assertTrue((out_dir / "dossier.md").is_file())
             self.assertTrue((out_dir / "lane_a_01_sov-shell.patch").is_file())
