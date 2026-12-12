@@ -63,16 +63,19 @@ class TestRsiCouncil(unittest.TestCase):
             self.assertFalse(no_gates["ok"])
             self.assertEqual(no_gates["stage"], "missing_repo_gates")
 
-            # Stateful script relying on files left by Red run MUST fail Green (isolated clones).
-            stateful_poc = "from pathlib import Path\np = Path('cache')\nexisted = p.exists()\np.touch()\nassert existed\n"
-            stateful = verify_lane_a_candidate(
-                repo_dir=repo,
-                patch_text=_GOOD_PATCH,
-                verify_script=stateful_poc,
-                gate_cmds=[[sys.executable, "-c", "pass"]],
-            )
-            self.assertFalse(stateful["ok"])
-            self.assertEqual(stateful["stage"], "green_failed")
+            # Stateful scripts caching in cwd OR beside __file__ MUST fail Green (separate destroyed tempdirs).
+            for stateful_poc in (
+                "from pathlib import Path\np = Path('cache')\nexisted = p.exists()\np.touch()\nassert existed\n",
+                "from pathlib import Path\np = Path(__file__).with_suffix('.cache')\nexisted = p.exists()\np.touch()\nassert existed\n",
+            ):
+                stateful = verify_lane_a_candidate(
+                    repo_dir=repo,
+                    patch_text=_GOOD_PATCH,
+                    verify_script=stateful_poc,
+                    gate_cmds=[[sys.executable, "-c", "pass"]],
+                )
+                self.assertFalse(stateful["ok"])
+                self.assertEqual(stateful["stage"], "green_failed")
 
             # Tautological script (passes on unpatched base) must be rejected.
             taut = verify_lane_a_candidate(

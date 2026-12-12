@@ -59,20 +59,12 @@ def _run_subprocess(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: f
         return 124, f"timeout_after_{int(timeout_s)}s"
 
 
-def _prep_isolated_clones(root_tmp: Path, repo_dir: Path, verify_script: str, patch_text: str) -> tuple[Path, Path, Path, Path, dict[str, str], dict[str, str]]:
-    red_dir, grn_dir, red_tmp, grn_tmp = root_tmp / "red_base", root_tmp / "green_patched", root_tmp / "red_tmp", root_tmp / "green_tmp"
-    for d in (red_tmp, grn_tmp):
-        d.mkdir()
-    for dst in (red_dir, grn_dir):
-        shutil.copytree(repo_dir, dst, ignore=shutil.ignore_patterns(".git", "__pycache__", ".venv", "venv"))
-    script_p, patch_p = root_tmp / "verify_poc.py", root_tmp / "candidate.patch"
+def _prep_run_dir(root_tmp: Path, repo_dir: Path, verify_script: str) -> tuple[Path, Path, dict[str, str]]:
+    clone, run_tmp, script_p = root_tmp / repo_dir.name, root_tmp / "tmp", root_tmp / "verify_poc.py"
+    run_tmp.mkdir()
+    shutil.copytree(repo_dir, clone, ignore=shutil.ignore_patterns(".git", "__pycache__", ".venv", "venv"))
     script_p.write_text(verify_script, encoding="utf-8")
-    patch_p.write_text(patch_text, encoding="utf-8")
-    red_env, grn_env = (
-        {**os.environ, "RSI_REPO_DIR": str(red_dir), "TMPDIR": str(red_tmp), "PYTHONDONTWRITEBYTECODE": "1"},
-        {**os.environ, "RSI_REPO_DIR": str(grn_dir), "TMPDIR": str(grn_tmp), "PYTHONDONTWRITEBYTECODE": "1"},
-    )
-    return red_dir, grn_dir, script_p, patch_p, red_env, grn_env
+    return clone, script_p, {**os.environ, "RSI_REPO_DIR": str(clone), "TMPDIR": str(run_tmp), "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def verify_lane_a_candidate(
@@ -84,22 +76,28 @@ def verify_lane_a_candidate(
     python_bin: str = sys.executable,
     timeout_s: float = 90.0,
 ) -> dict[str, Any]:
-    """Deterministically prove Red->Green (isolated clones) + required immutable repo gates."""
+    """Deterministically prove Red->Green in separate destroyed temp sandboxes + required repo gates."""
     if not patch_text.strip() or len(patch_text) > _MAX_PATCH_CHARS or _FORBIDDEN_PATCH_RE.search(patch_text):
         return {"ok": False, "stage": "patch_guard", "detail": "empty_oversized_or_forbidden_patch"}
     if not verify_script.strip() or not gate_cmds:
         return {"ok": False, "stage": "missing_verify_script" if not verify_script.strip() else "missing_repo_gates", "detail": "verify_script_and_gate_cmds_required"}
-    with tempfile.TemporaryDirectory(prefix="sov-rsi-") as tmp:
-        red_dir, grn_dir, script_p, patch_p, red_env, grn_env = _prep_isolated_clones(Path(tmp), repo_dir, verify_script, patch_text)
-        if p_err := _check_patch_paths_git(patch_p, grn_dir, grn_env):
+    with tempfile.TemporaryDirectory(prefix="sov-rsi-red-") as red_tmp:
+        red_dir, red_script, red_env = _prep_run_dir(Path(red_tmp), repo_dir, verify_script)
+        patch_p = Path(red_tmp) / "candidate.patch"
+        patch_p.write_text(patch_text, encoding="utf-8")
+        if p_err := _check_patch_paths_git(patch_p, red_dir, red_env):
             return {"ok": False, "stage": "patch_guard", "detail": p_err}
-        red_rc, red_out = _run_subprocess([python_bin, str(script_p)], red_dir, red_env, timeout_s)
+        red_rc, red_out = _run_subprocess([python_bin, str(red_script)], red_dir, red_env, timeout_s)
         if red_rc == 0:
             return {"ok": False, "stage": "red_not_reproduced", "red_rc": 0, "detail": red_out[-400:]}
+    with tempfile.TemporaryDirectory(prefix="sov-rsi-grn-") as grn_tmp:
+        grn_dir, grn_script, grn_env = _prep_run_dir(Path(grn_tmp), repo_dir, verify_script)
+        patch_p = Path(grn_tmp) / "candidate.patch"
+        patch_p.write_text(patch_text, encoding="utf-8")
         ap_rc, ap_out = _run_subprocess(["git", "apply", "--whitespace=nowarn", str(patch_p)], grn_dir, grn_env, 30.0)
         if ap_rc != 0:
             return {"ok": False, "stage": "git_apply_failed", "red_rc": red_rc, "detail": ap_out[-400:]}
-        green_rc, green_out = _run_subprocess([python_bin, str(script_p)], grn_dir, grn_env, timeout_s)
+        green_rc, green_out = _run_subprocess([python_bin, str(grn_script)], grn_dir, grn_env, timeout_s)
         if green_rc != 0:
             return {"ok": False, "stage": "green_failed", "red_rc": red_rc, "green_rc": green_rc, "detail": green_out[-400:]}
         for cmd in gate_cmds:
