@@ -25,6 +25,7 @@ capabilities = [
   { id = "cleanroom-e2e", note = "Clean-room full-system cross-app E2E verification harness" },
   { id = "sov-exam", note = "Lane-agnostic static + live throwaway stack adversarial exam harness" },
   { id = "opt-hill-climber", note = "Bounded lane-agnostic hill-climbing optimizer with immutable verifier, profiler feedback, and keep/revert ledger" },
+  { id = "sov-rsi-council", note = "Bounded proof-gated RSI council (air-gapped research + throwaway sandbox + chair/veto/breaker + two-lane Morning Dossier)" },
 ]
 
 [file_statement_overrides]

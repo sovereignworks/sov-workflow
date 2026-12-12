@@ -14,6 +14,7 @@ dependencies = [
 
 [project.scripts]
 sov-exam = "sov_workflow.exam_runner:main"
+sov-rsi = "sov_workflow.rsi_council:main"
 
 [tool.setuptools.packages.find]
 include = ["sov_workflow*"]

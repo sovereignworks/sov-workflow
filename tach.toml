@@ -40,3 +40,11 @@ depends_on = ["sov_workflow.exam_sandbox", "sov_workflow.exam_scorecard", "sov_w
 [[modules]]
 path = "sov_workflow.optimizer"
 depends_on = ["sov_workflow.exam_runner", "sov_workflow.exam_scorecard"]
+
+[[modules]]
+path = "sov_workflow.rsi_dossier"
+depends_on = []
+
+[[modules]]
+path = "sov_workflow.rsi_council"
+depends_on = ["sov_workflow.exam_runner", "sov_workflow.exam_sandbox", "sov_workflow.exam_scorecard", "sov_workflow.rsi_dossier"]
