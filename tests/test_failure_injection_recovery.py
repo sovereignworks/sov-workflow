@@ -1,13 +1,93 @@
 """Sprint 2 Failure-Injection Crash-Recovery Proof for DBOS durable qa_runner."""
 from __future__ import annotations
 
+import json
+import os
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from dbos import DBOS, DBOSConfig
 
 from sov_workflow import qa_runner
+
+_SIGKILL_WORKER = r"""
+import json, os, sys, time
+from pathlib import Path
+from dbos import DBOS, DBOSConfig, SetWorkflowID
+from sov_workflow import qa_runner
+
+mode, db_path, log_dir, wf_id = sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]
+sid = "st-sigkill99"
+
+def _log(name: str) -> None:
+    with (log_dir / f"{name}.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\n")
+
+class StubAgile:
+    def rpc(self, op, **kw):
+        if op == "list_sprint_stories":
+            return [{"id": sid, "title": "[S09] SIGKILL mid-ship", "status": "ready"}]
+        if op == "lint_story":
+            return {"ok": True}
+        if op == "transition_story":
+            _log(f"transition_{kw.get('new_status')}")
+        return {"ok": True}
+
+class StubGh:
+    def add_labels(self, *_a, **_kw):
+        pass
+
+    def list_check_runs(self, *_a, **_kw):
+        return [{"name": "test", "status": "completed", "conclusion": "success"}]
+
+def fake_author(*_a, **_kw):
+    _log("author")
+    return {"ok": True, "pr_number": 99, "commit_sha": "c" * 40, "review_id": "rev-99", "author_family": "openai"}
+
+def fake_review(*_a, **_kw):
+    _log("review")
+    return {"ok": True, "approved": True, "author_family": "openai", "reviewer_families": ["anthropic"]}
+
+def fake_ship(*_a, **_kw):
+    if (log_dir / "pause_before_ship").exists():
+        (log_dir / "ready_to_kill").write_text("1", encoding="utf-8")
+        time.sleep(30.0)
+    _log("ship")
+    return {"ok": True, "delivered": True, "merge_sha": "d" * 40, "delivery_id": "del-99"}
+
+def fake_oracle(*_a, **_kw):
+    _log("oracle")
+    return {"ok": True, "passed": True}
+
+qa_runner.set_qa_runtime(qa_runner.QARuntimeContext(
+    repo_slug="sov-canary", owner="sovereignworks", short="sov-canary",
+    mirror_dir=log_dir, push_url="https://example.invalid/r.git",
+    enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
+    agent=object(), reviewer_agent=object(), agile=StubAgile(), agile_reviewer=StubAgile(),
+    gh_builder=StubGh(), gh_reviewer=StubGh(), review_app_id=6105695,
+    author_fn=fake_author, review_fn=fake_review, ship_fn=fake_ship,
+    verify_checks_fn=lambda *_a, **_kw: (True, "ok"), oracle_fn=fake_oracle,
+    prior_delivery_fn=lambda *_a, **_kw: None, recover_pr_fn=lambda *_a, **_kw: None,
+))
+DBOS.destroy(destroy_registry=False)
+DBOS(config=DBOSConfig(name="fi-sigkill-qa", system_database_url=f"sqlite:///{db_path}", application_version="fi-v1"))
+DBOS.launch()
+try:
+    if mode == "start":
+        with SetWorkflowID(wf_id):
+            res = qa_runner.run_sprint_workflow("CANARY", "sp-sigkill", max_story_attempts=2, has_uat=True)
+        print(json.dumps(res))
+    else:
+        res = DBOS.retrieve_workflow(wf_id).get_result()
+        print(json.dumps(res))
+finally:
+    DBOS.destroy(destroy_registry=False)
+"""
 
 
 class _StubGh:
@@ -188,6 +268,56 @@ class Sprint2DBOSFailureInjectionTests(unittest.TestCase):
                 self.assertEqual(len(pauses), 2)
             finally:
                 DBOS.destroy(destroy_registry=False)
+
+
+    def test_sigkill_mid_workflow_recovers_same_workflow_id_without_duplicating_steps(self) -> None:
+        wf_id = f"wf-sigkill-{os.getpid()}-{int(time.time())}"
+        repo_root = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            db_path = mdir / "dbos_crash.sqlite"
+            (mdir / "pause_before_ship").write_text("1", encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": repo_root}
+            proc1 = subprocess.Popen(
+                [sys.executable, "-c", _SIGKILL_WORKER, "start", str(db_path), str(mdir), wf_id],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline and not (mdir / "ready_to_kill").exists():
+                    if proc1.poll() is not None:
+                        _, err = proc1.communicate(timeout=5)
+                        self.fail(f"worker1 exited early ({proc1.returncode}): {err}")
+                    time.sleep(0.1)
+                self.assertTrue((mdir / "ready_to_kill").exists(), "worker1 did not reach pre-ship crash boundary")
+                os.kill(proc1.pid, signal.SIGKILL)
+                proc1.wait(timeout=10)
+            finally:
+                if proc1.poll() is None:
+                    proc1.kill()
+                    proc1.wait(timeout=5)
+                for stream in (proc1.stdout, proc1.stderr):
+                    if stream is not None:
+                        stream.close()
+
+            (mdir / "pause_before_ship").unlink(missing_ok=True)
+            proc2 = subprocess.run(
+                [sys.executable, "-c", _SIGKILL_WORKER, "recover", str(db_path), str(mdir), wf_id],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, f"worker2 failed: {proc2.stderr}")
+            res = json.loads([ln for ln in proc2.stdout.splitlines() if ln.strip()][-1])
+            self.assertTrue(res["ok"], res)
+            for name in ("author", "review", "ship", "oracle", "transition_verified"):
+                runs = (mdir / f"{name}.log").read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(runs), 1, f"{name} must execute exactly once across SIGKILL recovery; got {runs}")
 
 
 if __name__ == "__main__":
