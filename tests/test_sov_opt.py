@@ -51,6 +51,7 @@ class SovOptimizerTests(unittest.TestCase):
                 round_idx["n"] += 1
                 n = round_idx["n"]
                 self.assertIn("PROFILE", payload["prompt"])
+                self.assertTrue(set(payload).issubset({"prompt", "select", "deadline_s", "wait_s"}))
                 if n == 1:
                     # Attempt 1: CHEAT — tries to edit immutable test file -> MUST be rejected!
                     ans = {"hypothesis": "cheat test", "edits": [{"path": "test_algo.py", "content": "assert True\n"}]}
