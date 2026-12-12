@@ -24,6 +24,7 @@ capabilities = [
   { id = "lunduke-explorer", note = "Exploratory Playwright state-graph fuzzer and multi-oracle detector" },
   { id = "cleanroom-e2e", note = "Clean-room full-system cross-app E2E verification harness" },
   { id = "sov-exam", note = "Lane-agnostic static + live throwaway stack adversarial exam harness" },
+  { id = "opt-hill-climber", note = "Bounded lane-agnostic hill-climbing optimizer with immutable verifier, profiler feedback, and keep/revert ledger" },
 ]
 
 [file_statement_overrides]

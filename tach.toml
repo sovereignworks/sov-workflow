@@ -36,3 +36,7 @@ depends_on = ["sov_workflow.exam_sandbox"]
 [[modules]]
 path = "sov_workflow.exam_runner"
 depends_on = ["sov_workflow.exam_sandbox", "sov_workflow.exam_scorecard", "sov_workflow.exam_regression"]
+
+[[modules]]
+path = "sov_workflow.optimizer"
+depends_on = ["sov_workflow.exam_runner", "sov_workflow.exam_scorecard"]
