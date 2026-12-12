@@ -24,9 +24,13 @@ _FORBIDDEN_SEGMENTS = frozenset({".git", ".github", ".sovworks"})
 
 
 def _normalize_rel(path_str: str) -> str:
-    clean = path_str.strip().replace("\\", "/").lstrip("./")
-    parts = [p for p in clean.split("/") if p]
-    if not parts or clean.startswith("/") or ".." in parts or any(p in _FORBIDDEN_SEGMENTS for p in parts):
+    raw = path_str.strip().replace("\\", "/")
+    if not raw or raw.startswith("/"):
+        raise ValueError(f"invalid_target_path:{path_str}")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    parts = [p for p in raw.split("/") if p]
+    if not parts or ".." in parts or any(p in _FORBIDDEN_SEGMENTS for p in parts):
         raise ValueError(f"invalid_target_path:{path_str}")
     return "/".join(parts)
 
@@ -205,10 +209,14 @@ def _execute_opt_round(
         baseline_metric=baseline_metric, best_metric=best_metric, profile_text=best_profile,
         files=best_files, history=history,
     )
-    res = call_fn(
-        agent_url, token,
-        {"prompt": prompt, "select": select, "workspace_mode": "none", "deadline_s": int(deadline_s), "wait_s": 0},
-    )
+    try:
+        res = call_fn(
+            agent_url, token,
+            {"prompt": prompt, "select": select, "workspace_mode": "none", "deadline_s": int(deadline_s), "wait_s": 0},
+        )
+    except Exception as exc:
+        entry = {"round": rnd, "decision": "reverted_agent_error", "hypothesis": "", "metric": None, "detail": f"exception:{exc}"[:240], "elapsed_s": round(time.monotonic() - r_t0, 2)}
+        return entry, best_metric, best_profile, best_files
     if res.get("state") != "done":
         entry = {"round": rnd, "decision": "reverted_agent_error", "hypothesis": "", "metric": None, "detail": f"{res.get('state')}:{res.get('error', '')}", "elapsed_s": round(time.monotonic() - r_t0, 2)}
         return entry, best_metric, best_profile, best_files

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from sov_workflow.optimizer import render_opt_markdown, run_optimizer
+from sov_workflow.optimizer import _normalize_rel, render_opt_markdown, run_optimizer
 
 
 class SovOptimizerTests(unittest.TestCase):
@@ -60,8 +60,11 @@ class SovOptimizerTests(unittest.TestCase):
                 elif n == 3:
                     # Attempt 3: REAL WIN 1 (100 -> 20, 5x faster!) -> MUST keep!
                     ans = {"hypothesis": "O(n) sum", "edits": [{"path": "algo.py", "content": "def compute(n: int) -> int:\n    return sum(n for _ in range(n))\n"}]}
+                elif n == 4:
+                    # Attempt 4: TRANSIENT AGENT EXCEPTION -> MUST be contained & keep prior win!
+                    raise RuntimeError("transient_http_502")
                 else:
-                    # Attempt 4: REAL WIN 2 (20 -> 5, 20x faster!) -> MUST compound on Win 1!
+                    # Attempt 5: REAL WIN 2 (20 -> 5, 20x faster!) -> MUST compound on Win 1!
                     ans = {"hypothesis": "O(1) formula", "edits": [{"path": "algo.py", "content": "def compute(n: int) -> int:\n    return n * n\n"}]}
                 return {"id": f"c{n}", "state": "done", "answer": f"```json\n{json.dumps(ans)}\n```"}
 
@@ -77,7 +80,7 @@ class SovOptimizerTests(unittest.TestCase):
                 target_factor=10.0,
                 trials=2,
                 warmup=0,
-                max_rounds=4,
+                max_rounds=5,
                 token="fake-tok",
                 call_fn=fake_call,
             )
@@ -90,11 +93,19 @@ class SovOptimizerTests(unittest.TestCase):
                 "reverted_disallowed_path",
                 "reverted_test_failed",
                 "kept",
+                "reverted_agent_error",
                 "kept",
             ])
             self.assertIn("return n * n", rep["patch"])
             md = render_opt_markdown(rep)
             self.assertIn("20.0×", md)
+
+    def test_normalize_rel_preserves_dotfiles_and_rejects_forbidden_or_abs(self) -> None:
+        self.assertEqual(_normalize_rel("./.env.example"), ".env.example")
+        self.assertEqual(_normalize_rel("././sub/algo.py"), "sub/algo.py")
+        for bad in ("/etc/passwd", ".github/workflows/ci.yml", "./.sovworks/config", "../escape.py", ""):
+            with self.assertRaises(ValueError):
+                _normalize_rel(bad)
 
 
 if __name__ == "__main__":
