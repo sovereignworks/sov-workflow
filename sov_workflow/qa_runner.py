@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import re
@@ -71,6 +72,9 @@ class QARuntimeContext:
     ship_fn: Any = None
     oracle_fn: Any = None
     verify_checks_fn: Any = None
+    prior_delivery_fn: Any = None
+    recover_pr_fn: Any = None
+    select_sprint_fn: Any = None
     github_actions_app_id: int = 15368
     review_check_name: str = "sovworks-review"
     builder_github_token_file: Path | None = None
@@ -123,54 +127,38 @@ def step_lint_story(story_id: str) -> dict[str, Any]:
     return dict(ctx.agile.rpc("lint_story", story_id=story_id) or {})
 
 
+def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, Any]:
+    """Load and validate an immutable sov.sprint.binding@1 record written by sov-control."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != "sov.sprint.binding@1":
+        raise ValueError("invalid_execution_binding_schema")
+    if str(data.get("program") or "") != expected_program or not str(data.get("sprint_id") or "").strip():
+        raise ValueError(f"execution_binding_program_mismatch:{data.get('program')}!={expected_program}")
+    cpath_raw, want_sha = str(data.get("oracle_contract_path") or "").strip(), str(data.get("oracle_contract_sha256") or "").strip()
+    if cpath_raw and want_sha:
+        cpath = Path(cpath_raw)
+        if not cpath.is_file() or hashlib.sha256(cpath.read_bytes()).hexdigest() != want_sha:
+            raise ValueError("execution_binding_contract_sha_mismatch")
+    return data
+
+
+def _select_bound_sprint(sprints: list[dict[str, Any]], *, bound_sprint_id: str | None = None, select_fn: Any = None) -> tuple[dict[str, Any] | None, str]:
+    fn = select_fn or importlib.import_module("sov_qa.loop").select_active_sprint
+    return fn(sprints, bound_sprint_id=bound_sprint_id)
+
+
 @DBOS.step()
 def step_check_prior_delivery(story_id: str) -> dict[str, Any] | None:
     ctx = _require_ctx()
-    full_repo = f"{ctx.owner}/{ctx.short}"
-    hist = ctx.agile.rpc("story_history", story_id=story_id)
-    if not isinstance(hist, dict):
-        return None
-    deliveries = [d for d in (hist.get("deliveries") or []) if isinstance(d, dict)]
-    reviews = [r for r in (hist.get("reviews") or []) if isinstance(r, dict)]
-    if not deliveries or not reviews:
-        return None
-    latest_del, latest_rev = deliveries[-1], reviews[-1]
-    if latest_del.get("status") != "verified" or latest_del.get("repo") != full_repo:
-        return None
-    if latest_rev.get("status") != "merged" or not latest_rev.get("merge_sha"):
-        return None
-    if latest_rev.get("merge_sha") != latest_del.get("commit_sha"):
-        return None
-    return {
-        "delivery_id": latest_del.get("id"),
-        "merge_sha": latest_del["commit_sha"],
-        "author_family": latest_rev.get("author_family"),
-    }
+    fn = ctx.prior_delivery_fn or importlib.import_module("sov_qa.loop").already_delivered
+    return fn(ctx.agile, story_id, f"{ctx.owner}/{ctx.short}")
 
 
 @DBOS.step()
 def step_find_open_pr(story_id: str) -> dict[str, Any] | None:
     ctx = _require_ctx()
-    if not hasattr(ctx.gh_builder, "list_open_prs"):
-        return None
-    branch_ref = f"story/{story_id[:12]}"
-    full_repo = f"{ctx.owner}/{ctx.short}".lower()
-    for cand in ctx.gh_builder.list_open_prs(ctx.owner, ctx.short, use_etag=False) or []:
-        head = cand.get("head") or {}
-        head_repo = str(((head.get("repo") or {}).get("full_name")) or "").lower()
-        head_sha = str(head.get("sha") or "")
-        if str(head.get("ref") or "") == branch_ref and head_repo == full_repo and head_sha:
-            open_rev_id = None
-            try:
-                hist = ctx.agile.rpc("story_history", story_id=story_id)
-                for r in reversed((hist.get("reviews") or []) if isinstance(hist, dict) else []):
-                    if isinstance(r, dict) and r.get("status") in ("requested", "claimed") and r.get("target_sha") in (None, "", head_sha):
-                        open_rev_id = r.get("id")
-                        break
-            except Exception:  # noqa: BLE001
-                open_rev_id = None
-            return {"ok": True, "pr_number": int(cand["number"]), "commit_sha": head_sha, "review_id": open_rev_id}
-    return None
+    fn = ctx.recover_pr_fn or importlib.import_module("sov_qa.loop").recover_story_pr
+    return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id)
 
 
 @DBOS.step()
@@ -319,6 +307,69 @@ def step_pause_sprint(sprint_id: str, story_id: str, reason: str) -> dict[str, A
     return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": story_id, "reason": reason}
 
 
+def _run_attempt_once(
+    program_code: str,
+    sprint_id: str,
+    story: dict[str, Any],
+    *,
+    sid: str,
+    attempt: int,
+    open_pr: dict[str, Any] | None,
+    pr_number: int | None,
+    feedback: str,
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, int | None, str, dict[str, Any] | None]:
+    if attempt == 1 and open_pr is not None:
+        auth, pr_num = open_pr, int(open_pr["pr_number"])
+    else:
+        DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "author", "attempt": attempt})
+        auth = step_author_story(story, pr_number, feedback)
+        if not auth.get("ok"):
+            return "stop", auth, None, pr_number, str(auth.get("reason") or "author_failed"), None
+        raw_pr = auth.get("pr_number")
+        pr_num = int(raw_pr) if raw_pr is not None else None
+        if pr_num is None:
+            return "stop", auth, None, None, "missing_pr_number", None
+    sync = step_mirror_sync()
+    if not sync.get("ok"):
+        return "sync_err", auth, None, pr_num, "mirror_sync_failed", sync
+    DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "ci", "pr_number": pr_num})
+    ci = step_wait_ci(str(auth["commit_sha"]))
+    if not ci.get("ok"):
+        return "retry", auth, None, pr_num, str(ci.get("detail") or ""), None
+    DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "review", "pr_number": pr_num})
+    rev = step_review_pr(pr_num, auth.get("review_id"))
+    return ("approved" if rev.get("approved") else "review_fail"), auth, rev, pr_num, str(rev.get("reason") or "changes_requested"), None
+
+
+def _author_and_review_story(
+    program_code: str,
+    sprint_id: str,
+    story: dict[str, Any],
+    *,
+    sid: str,
+    open_pr: dict[str, Any] | None,
+    max_story_attempts: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int | None, str, dict[str, Any] | None]:
+    if open_pr is not None and open_pr.get("merged"):
+        return open_pr, {"approved": True, "author_family": open_pr.get("author_family")}, int(open_pr["pr_number"]), "", None
+    pr_number: int | None = None
+    feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
+    for attempt in range(1, max(1, max_story_attempts) + 1):
+        outcome, auth, rev, pr_number, detail, sync_err = _run_attempt_once(
+            program_code, sprint_id, story, sid=sid, attempt=attempt, open_pr=open_pr, pr_number=pr_number, feedback=feedback,
+        )
+        if outcome in ("approved", "stop", "sync_err"):
+            return auth, rev, pr_number, detail, sync_err
+        if outcome == "retry":
+            last_fail_reason, feedback = "ci_failed", detail
+            continue
+        last_fail_reason = detail
+        if (rev and rev.get("retryable")) or attempt >= max(1, max_story_attempts):
+            break
+        feedback = _review_feedback(rev or {})
+    return auth, rev, pr_number, last_fail_reason, None
+
+
 @DBOS.workflow()
 def run_sprint_workflow(program_code: str, sprint_id: str, max_story_attempts: int = 2, has_uat: bool = True) -> dict[str, Any]:
     """Durable DBOS sprint workflow: executes every unverified story with step-level crash recovery."""
@@ -356,39 +407,11 @@ def run_sprint_workflow(program_code: str, sprint_id: str, max_story_attempts: i
                     step_transition_story(sid, "ready")
                     story = {**story, "status": "ready"}
                 open_pr = step_find_open_pr(sid) if story.get("status") == "in_review" else None
-                feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
-                for attempt in range(1, max(1, max_story_attempts) + 1):
-                    if attempt == 1 and open_pr is not None:
-                        auth = open_pr
-                        pr_number = int(open_pr["pr_number"])
-                    else:
-                        DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "author", "attempt": attempt})
-                        auth = step_author_story(story, pr_number, feedback)
-                        if not auth.get("ok"):
-                            last_fail_reason = str(auth.get("reason") or "author_failed")
-                            break
-                        raw_pr = auth.get("pr_number")
-                        pr_number = int(raw_pr) if raw_pr is not None else None
-                        if pr_number is None:
-                            last_fail_reason = "missing_pr_number"
-                            break
-                        story = {**story, "status": "in_review"}
-                    sync = step_mirror_sync()
-                    if not sync.get("ok"):
-                        return _pause(sid, "mirror_sync_failed", pr_number=pr_number, detail=sync.get("detail"))
-                    DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "ci", "pr_number": pr_number})
-                    ci = step_wait_ci(str(auth["commit_sha"]))
-                    if not ci.get("ok"):
-                        last_fail_reason, feedback, rev = "ci_failed", str(ci.get("detail") or ""), None
-                        continue
-                    DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "review", "pr_number": pr_number})
-                    rev = step_review_pr(pr_number, auth.get("review_id"))
-                    if rev.get("approved"):
-                        break
-                    last_fail_reason = str(rev.get("reason") or "changes_requested")
-                    if rev.get("retryable") or attempt >= max(1, max_story_attempts):
-                        break
-                    feedback = _review_feedback(rev)
+                auth, rev, pr_number, last_fail_reason, sync_err = _author_and_review_story(
+                    program_code, sprint_id, story, sid=sid, open_pr=open_pr, max_story_attempts=max_story_attempts,
+                )
+                if sync_err is not None:
+                    return _pause(sid, "mirror_sync_failed", pr_number=pr_number, detail=sync_err.get("detail"))
                 if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
                     if pr_number is not None:
                         step_label_pr_needs_mark(pr_number)
@@ -403,13 +426,13 @@ def run_sprint_workflow(program_code: str, sprint_id: str, max_story_attempts: i
             if not sync.get("ok"):
                 return _pause(sid, "mirror_sync_failed", pr_number=pr_number, detail=sync.get("detail"))
 
-            oracle_res = None
-            if has_uat:
-                DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "oracle", "merge_sha": merge_sha})
-                deferred_codes = sorted(sprint_codes - verified_codes - ({cur_code} if cur_code else set()))
-                oracle_res = step_run_oracle(sid, delivery_id, author_family, deferred_codes)
-                if not oracle_res.get("ok") or not oracle_res.get("passed"):
-                    return _pause(sid, "oracle_failed", pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
+            if not has_uat:
+                return _pause(sid, "verification_incomplete_no_uat_url", pr_number=pr_number, merge_sha=merge_sha, delivery_id=delivery_id)
+            DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "oracle", "merge_sha": merge_sha})
+            deferred_codes = sorted(sprint_codes - verified_codes - ({cur_code} if cur_code else set()))
+            oracle_res = step_run_oracle(sid, delivery_id, author_family, deferred_codes)
+            if not oracle_res.get("ok") or not oracle_res.get("passed"):
+                return _pause(sid, "oracle_failed", pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
             step_transition_story(sid, "verified")
             if cur_code:
@@ -425,6 +448,7 @@ def run_sprint_workflow(program_code: str, sprint_id: str, max_story_attempts: i
 def _build_runtime_from_args(args: argparse.Namespace) -> QARuntimeContext:
     qa_author = importlib.import_module("sov_qa.author")
     qa_http = importlib.import_module("sov_qa.http_util")
+    qa_loop = importlib.import_module("sov_qa.loop")
     qa_oracle = importlib.import_module("sov_qa.oracle")
     qa_policy = importlib.import_module("sov_qa.policy")
     qa_review = importlib.import_module("sov_qa.review")
@@ -477,6 +501,9 @@ def _build_runtime_from_args(args: argparse.Namespace) -> QARuntimeContext:
         ship_fn=qa_ship.ship_pr,
         oracle_fn=qa_oracle.run_oracle,
         verify_checks_fn=qa_ship.verify_required_checks,
+        prior_delivery_fn=qa_loop.already_delivered,
+        recover_pr_fn=qa_loop.recover_story_pr,
+        select_sprint_fn=qa_loop.select_active_sprint,
         github_actions_app_id=int(qa_ship.GITHUB_ACTIONS_APP_ID),
         review_check_name=str(qa_review.REVIEW_CHECK_NAME),
         builder_github_token_file=Path(args.builder_github_token_file),
@@ -486,37 +513,32 @@ def _build_runtime_from_args(args: argparse.Namespace) -> QARuntimeContext:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="sov-workflow-qa")
-    parser.add_argument("--dbos-dsn-file", required=True)
+    for req_opt in ("--dbos-dsn-file", "--program", "--repo", "--mirror-dir", "--push-url", "--agent-token-file", "--agile-token-file", "--builder-github-token-file", "--reviewer-github-token-file"):
+        parser.add_argument(req_opt, required=True)
+    for opt in ("--reviewer-agent-token-file", "--reviewer-agile-token-file", "--mirror-sync-cmd", "--uat-url", "--uat-auth-file", "--oracle-contract", "--execution-binding", "--sprint-id", "--plan-out", "--ledger-file", "--provenance-dir", "--select-model"):
+        parser.add_argument(opt)
     parser.add_argument("--dbos-schema", default="wf_qa")
-    parser.add_argument("--program", required=True)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--mirror-dir", required=True)
-    parser.add_argument("--push-url", required=True)
     parser.add_argument("--enrolled-repos", default="/etc/sovworks/enrolled-repos.json")
     parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--reviewer-agent-token-file")
     parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file", required=True)
-    parser.add_argument("--reviewer-agile-token-file")
-    parser.add_argument("--builder-github-token-file", required=True)
-    parser.add_argument("--reviewer-github-token-file", required=True)
     parser.add_argument("--review-app-id", type=int, required=True)
-    parser.add_argument("--mirror-sync-cmd")
-    parser.add_argument("--uat-url")
-    parser.add_argument("--uat-auth-file")
-    parser.add_argument("--oracle-contract")
-    parser.add_argument("--plan-out")
-    parser.add_argument("--ledger-file")
-    parser.add_argument("--provenance-dir")
     parser.add_argument("--ci-check", default="test")
-    parser.add_argument("--select-model")
     parser.add_argument("--max-story-attempts", type=int, default=2)
     parser.add_argument("--no-bwrap", action="store_true")
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
 
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+
+    bound_sprint_id: str | None = args.sprint_id
+    if args.execution_binding:
+        binding = load_execution_binding(Path(args.execution_binding), expected_program=args.program)
+        bound_sprint_id = str(binding["sprint_id"])
+        if binding.get("oracle_contract_path"):
+            args.oracle_contract = str(binding["oracle_contract_path"])
     ctx = _build_runtime_from_args(args)
     set_qa_runtime(ctx)
     runtime = launch_service_dbos(
@@ -535,11 +557,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if res.get("ok") else 1
 
         sprints = ctx.agile.rpc("list_sprints", program_code=args.program) or []
-        active = [s for s in sprints if isinstance(s, dict) and s.get("status") == "active"]
-        if not active:
-            print(json.dumps({"ok": True, "idle": True, "reason": "no_active_approved_sprint"}))
-            return 0
-        sprint_id = str(active[0]["id"])
+        sprint, sprint_reason = _select_bound_sprint(sprints, bound_sprint_id=bound_sprint_id, select_fn=ctx.select_sprint_fn)
+        if sprint is None:
+            is_idle = sprint_reason == "no_active_approved_sprint"
+            print(json.dumps({"ok": is_idle, "idle": is_idle, "reason": sprint_reason}))
+            return 0 if is_idle else 1
+        sprint_id = str(sprint["id"])
         wf_id = f"qa_{args.program.lower()}_{sprint_id[:12]}_{int(time.time())}"
         handle = enqueue_partitioned(
             QA_SPRINT_QUEUE_NAME,
