@@ -212,7 +212,7 @@ def _execute_opt_round(
     try:
         res = call_fn(
             agent_url, token,
-            {"prompt": prompt, "select": select, "workspace_mode": "none", "deadline_s": int(deadline_s), "wait_s": 0},
+            {"prompt": prompt, "select": select, "deadline_s": int(deadline_s), "wait_s": 55.0},
         )
     except Exception as exc:
         entry = {"round": rnd, "decision": "reverted_agent_error", "hypothesis": "", "metric": None, "detail": f"exception:{exc}"[:240], "elapsed_s": round(time.monotonic() - r_t0, 2)}
