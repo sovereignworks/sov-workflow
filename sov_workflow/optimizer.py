@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from .exam_runner import DEFAULT_AGENT_URL, load_agent_token, submit_agent_call
-from .exam_scorecard import extract_json_payload
 
 _METRIC_RE = re.compile(r"(?m)^METRIC:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$")
+_PATCH_PATH_RE = re.compile(r"(?m)^(?:diff --git a/(.+?) b/(.+?)|(?:\+\+\+|---) [ab]/(.+?))$")
+_FORBIDDEN_PATCH_RE = re.compile(r"(?m)^(?:(?:new file |new |old )?mode 120000|rename (?:from|to) |copy (?:from|to) )")
 _FORBIDDEN_SEGMENTS = frozenset({".git", ".github", ".sovworks"})
 
 
@@ -107,56 +108,30 @@ def build_opt_prompt(
     baseline_metric: float,
     best_metric: float,
     profile_text: str,
-    files: dict[str, str],
+    target_files: list[str],
     history: list[dict[str, Any]],
+    workspace_repo: str,
 ) -> str:
     hist_lines = [
         f"- Round {h['round']} [{h['decision']}]: {h.get('hypothesis', '')} -> metric={h.get('metric')} ({h.get('detail', '')[:160]})"
         for h in history[-8:]
     ]
-    file_blocks = "\n\n".join(f"### FILE: {rel}\n```python\n{src}\n```" for rel, src in files.items())
     return (
         f"You are an elite performance & systems optimizer in Round {round_num}/{max_rounds} of an automated hill-climbing loop.\n"
         f"GOAL: {goal}\n"
         f"METRIC DIRECTION: {'LOWER is better' if direction == 'lower' else 'HIGHER is better'} "
         f"(baseline={baseline_metric:.4f}, current_best={best_metric:.4f}, current_gain={_gain_factor(baseline_metric, best_metric, direction=direction):.2f}x).\n"
-        "STRICT ANTI-CHEAT RULES:\n"
-        "1. You may ONLY edit the listed target file(s). Never modify tests, benchmarks, or skip real computation.\n"
-        "2. Preserve exact public behavior, determinism, and output equivalence — an immutable verifier tests every edit.\n"
-        "3. Think boldly: algorithmic/data-structure improvements, vectorization/C-backed Pillow/stdlib ops, LUTs, caching, "
-        "multiprocessing/threading, eliminating inner Python pixel/geometry loops — not cosmetic micro-edits.\n"
+        f"WORKSPACE: You are inside a writable checkout of `{workspace_repo}` (all prior kept wins are already applied).\n"
+        f"ALLOWED TARGET FILES TO EDIT: {', '.join(sorted(target_files))}\n"
+        "STRICT RULES:\n"
+        "1. Use your native file/search tools to inspect the repo, sibling files, and tests as needed.\n"
+        "2. Edit ONLY the allowed target file(s) directly on disk. Never modify tests, benchmarks, or other files.\n"
+        "3. Preserve exact public behavior, error handling, determinism, and readability — an immutable verifier checks every edit.\n"
         "4. Do NOT repeat failed hypotheses from prior rounds.\n"
         f"\nCURRENT PROFILER HOTSPOTS:\n{profile_text or '(none)'}\n"
-        f"\nPRIOR ROUNDS:\n{chr(10).join(hist_lines) if hist_lines else '(none yet)'}\n"
-        f"\nCURRENT BEST SOURCE FILES:\n{file_blocks}\n\n"
-        "Return ONLY a single JSON object inside ```json ... ``` with full updated file contents for each edited file:\n"
-        '{"hypothesis":"one concise sentence describing the algorithmic optimization",'
-        '"edits":[{"path":"relative/path.py","content":"<full updated file text>"}]}\n'
+        f"\nPRIOR ROUNDS:\n{chr(10).join(hist_lines) if hist_lines else '(none yet)'}\n\n"
+        "When done editing on disk, reply with ONE concise sentence describing your optimization hypothesis (do NOT paste file contents).\n"
     )
-
-
-def _apply_edits(workdir: Path, edits: Any, allowed: set[str]) -> tuple[list[str], str]:
-    if not isinstance(edits, list) or not edits:
-        return [], "no_edits_returned"
-    staged: list[tuple[str, str]] = []
-    for item in edits:
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("content"), str):
-            return [], "malformed_edit_entry"
-        try:
-            rel = _normalize_rel(item["path"])
-        except ValueError as exc:
-            return [], str(exc)
-        if rel not in allowed:
-            return [], f"disallowed_target_path:{rel}"
-        staged.append((rel, item["content"]))
-    changed: list[str] = []
-    for rel, content in staged:
-        dst = (workdir / rel).resolve()
-        if not dst.is_relative_to(workdir.resolve()) or dst.is_symlink():
-            return [], f"unsafe_write_target:{rel}"
-        dst.write_text(content, encoding="utf-8")
-        changed.append(rel)
-    return changed, ""
 
 
 def _restore_files(workdir: Path, snapshot: dict[str, str]) -> None:
@@ -178,6 +153,42 @@ def _unified_diff(baseline: dict[str, str], best: dict[str, str]) -> str:
     return "\n".join(chunks)
 
 
+def _extract_allowed_patch_paths(patch_text: str, reported: Any, allowed: set[str]) -> tuple[list[str], str]:
+    raw_paths = [p for p in (reported if isinstance(reported, list) else []) if isinstance(p, str)]
+    raw_paths.extend(p for grp in _PATCH_PATH_RE.findall(patch_text) for p in grp if p and p != "/dev/null")
+    changed: list[str] = []
+    for raw in raw_paths:
+        if '"' in raw:
+            return [], f"quoted_patch_path:{raw}"
+        try:
+            rel = _normalize_rel(raw)
+        except ValueError as exc:
+            return [], str(exc)
+        if rel not in allowed:
+            return [], f"disallowed_target_path:{rel}"
+        if rel not in changed:
+            changed.append(rel)
+    return (changed, "") if changed else ([], "no_edits_returned")
+
+
+def _apply_workspace_patch(
+    workdir: Path, baseline_files: dict[str, str], patch_text: str, reported: Any, allowed: set[str],
+) -> tuple[list[str], str]:
+    if not patch_text.strip() or _FORBIDDEN_PATCH_RE.search(patch_text):
+        return [], "empty_or_forbidden_workspace_patch"
+    changed, err = _extract_allowed_patch_paths(patch_text, reported, allowed)
+    if err:
+        return [], err
+    _restore_files(workdir, baseline_files)
+    proc = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=workdir, input=patch_text, text=True, capture_output=True, check=False)
+    if proc.returncode != 0:
+        return [], f"patch_apply_failed:{(proc.stderr or proc.stdout).strip()[:160]}"
+    root = workdir.resolve()
+    if any((workdir / rel).is_symlink() or not (workdir / rel).resolve().is_relative_to(root) for rel in changed):
+        return [], "unsafe_write_target"
+    return changed, ""
+
+
 def _execute_opt_round(
     workdir: Path,
     *,
@@ -189,6 +200,7 @@ def _execute_opt_round(
     baseline_metric: float,
     best_metric: float,
     best_profile: str,
+    baseline_files: dict[str, str],
     best_files: dict[str, str],
     allowed: set[str],
     history: list[dict[str, Any]],
@@ -202,39 +214,37 @@ def _execute_opt_round(
     warmup: int,
     cmd_timeout_s: float,
     call_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]],
+    workspace_repo: str,
+    workspace_ref: str = "main",
 ) -> tuple[dict[str, Any], float, str, dict[str, str]]:
     r_t0 = time.monotonic()
     prompt = build_opt_prompt(
         goal=goal, direction=direction, round_num=rnd, max_rounds=max_rounds,
         baseline_metric=baseline_metric, best_metric=best_metric, profile_text=best_profile,
-        files=best_files, history=history,
+        target_files=sorted(allowed), history=history, workspace_repo=workspace_repo,
     )
+    payload: dict[str, Any] = {
+        "prompt": prompt, "select": select, "workspace_repo": workspace_repo,
+        "workspace_ref": workspace_ref, "writable_workspace": True,
+        "deadline_s": int(deadline_s), "wait_s": 55.0,
+    }
+    if cur_patch := _unified_diff(baseline_files, best_files):
+        payload["workspace_patch"] = cur_patch
     try:
-        res = call_fn(
-            agent_url, token,
-            {"prompt": prompt, "select": select, "deadline_s": int(deadline_s), "wait_s": 55.0},
-        )
+        res = call_fn(agent_url, token, payload)
     except Exception as exc:
-        entry = {"round": rnd, "decision": "reverted_agent_error", "hypothesis": "", "metric": None, "detail": f"exception:{exc}"[:240], "elapsed_s": round(time.monotonic() - r_t0, 2)}
-        return entry, best_metric, best_profile, best_files
+        return {"round": rnd, "decision": "reverted_agent_error", "hypothesis": "", "metric": None, "detail": f"exception:{exc}"[:240], "elapsed_s": round(time.monotonic() - r_t0, 2)}, best_metric, best_profile, best_files
     if res.get("state") != "done":
-        entry = {"round": rnd, "decision": "reverted_agent_error", "hypothesis": "", "metric": None, "detail": f"{res.get('state')}:{res.get('error', '')}", "elapsed_s": round(time.monotonic() - r_t0, 2)}
-        return entry, best_metric, best_profile, best_files
-    parsed = extract_json_payload(str(res.get("answer") or ""))
-    if not isinstance(parsed, dict) or not parsed:
-        entry = {"round": rnd, "decision": "reverted_bad_json", "hypothesis": "", "metric": None, "detail": "empty_or_invalid_json", "elapsed_s": round(time.monotonic() - r_t0, 2)}
-        return entry, best_metric, best_profile, best_files
-    hyp = str(parsed.get("hypothesis") or "").strip()[:240]
-    changed, e_err = _apply_edits(workdir, parsed.get("edits"), allowed)
+        return {"round": rnd, "decision": "reverted_agent_error", "hypothesis": "", "metric": None, "detail": f"{res.get('state')}:{res.get('error', '')}", "elapsed_s": round(time.monotonic() - r_t0, 2)}, best_metric, best_profile, best_files
+    hyp = " ".join(str(res.get("answer") or "").splitlines()).strip()[:240]
+    changed, e_err = _apply_workspace_patch(workdir, baseline_files, str(res.get("workspace_patch") or ""), res.get("changed_files"), allowed)
     if e_err:
         _restore_files(workdir, best_files)
-        entry = {"round": rnd, "decision": "reverted_disallowed_path", "hypothesis": hyp, "metric": None, "detail": e_err, "elapsed_s": round(time.monotonic() - r_t0, 2)}
-        return entry, best_metric, best_profile, best_files
+        return {"round": rnd, "decision": "reverted_disallowed_path", "hypothesis": hyp, "metric": None, "detail": e_err, "elapsed_s": round(time.monotonic() - r_t0, 2)}, best_metric, best_profile, best_files
     ev = evaluate_candidate(workdir, test_cmd=test_cmd, bench_cmd=bench_cmd, trials=trials, warmup=warmup, cmd_timeout_s=cmd_timeout_s)
     if not ev["ok"]:
         _restore_files(workdir, best_files)
-        entry = {"round": rnd, "decision": f"reverted_{ev['stage']}_failed", "hypothesis": hyp, "metric": None, "detail": str(ev.get("error", ""))[:240], "elapsed_s": round(time.monotonic() - r_t0, 2)}
-        return entry, best_metric, best_profile, best_files
+        return {"round": rnd, "decision": f"reverted_{ev['stage']}_failed", "hypothesis": hyp, "metric": None, "detail": str(ev.get("error", ""))[:240], "elapsed_s": round(time.monotonic() - r_t0, 2)}, best_metric, best_profile, best_files
     cand_m = float(ev["metric"])
     if _is_improvement(cand_m, best_metric, direction=direction, min_gain_pct=min_gain_pct):
         new_files = {rel: (workdir / rel).read_text(encoding="utf-8") for rel in best_files}
@@ -273,10 +283,13 @@ def run_optimizer(
     deadline_s: float = 240.0,
     cmd_timeout_s: float = 120.0,
     call_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+    workspace_repo: str | None = None,
+    workspace_ref: str = "main",
 ) -> dict[str, Any]:
     """Run bounded hill-climbing optimization in an isolated copy of repo_dir."""
     t0 = time.monotonic()
     src_repo = Path(repo_dir).expanduser().resolve()
+    ws_repo = workspace_repo or src_repo.name
     allowed = {_normalize_rel(p) for p in target_files}
     if not allowed:
         raise ValueError("target_files_required")
@@ -297,9 +310,11 @@ def run_optimizer(
         for rnd in range(1, max(1, max_rounds) + 1):
             entry, best_metric, best_profile, best_files = _execute_opt_round(
                 workdir, rnd=rnd, max_rounds=max_rounds, goal=goal, direction=direction, min_gain_pct=min_gain_pct,
-                baseline_metric=baseline_metric, best_metric=best_metric, best_profile=best_profile, best_files=best_files,
-                allowed=allowed, history=history, select=select, agent_url=agent_url, token=tok, deadline_s=deadline_s,
-                test_cmd=test_cmd, bench_cmd=bench_cmd, trials=trials, warmup=warmup, cmd_timeout_s=cmd_timeout_s, call_fn=submit,
+                baseline_metric=baseline_metric, best_metric=best_metric, best_profile=best_profile,
+                baseline_files=baseline_files, best_files=best_files, allowed=allowed, history=history, select=select,
+                agent_url=agent_url, token=tok, deadline_s=deadline_s, test_cmd=test_cmd, bench_cmd=bench_cmd,
+                trials=trials, warmup=warmup, cmd_timeout_s=cmd_timeout_s, call_fn=submit,
+                workspace_repo=ws_repo, workspace_ref=workspace_ref,
             )
             history.append(entry)
 
@@ -363,6 +378,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent-token-file", default=None)
     p.add_argument("--deadline-s", type=float, default=240.0)
     p.add_argument("--cmd-timeout-s", type=float, default=120.0)
+    p.add_argument("--workspace-repo", default=None, help="Enrolled sov-agent mirror repo for native writable workspace mode (no prompt file-stuffing)")
+    p.add_argument("--workspace-ref", default="main")
     p.add_argument("--out-json", default=None)
     p.add_argument("--out-md", default=None)
     p.add_argument("--out-patch", default=None)
@@ -374,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         goal=args.goal, select=select, direction=args.direction, min_gain_pct=args.min_gain_pct,
         target_factor=args.target_factor, trials=args.trials, warmup=args.warmup, max_rounds=args.max_rounds,
         agent_url=args.agent_url, token_file=args.agent_token_file, deadline_s=args.deadline_s, cmd_timeout_s=args.cmd_timeout_s,
+        workspace_repo=args.workspace_repo, workspace_ref=args.workspace_ref,
     )
     md = render_opt_markdown(rep)
     if args.out_json:
