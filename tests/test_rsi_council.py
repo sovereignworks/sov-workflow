@@ -40,7 +40,7 @@ def _make_sample_repo(parent: Path, name: str = "sample-repo") -> Path:
 class TestRsiCouncil(unittest.TestCase):
     def test_verify_lane_a_red_to_green_and_patch_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo = _make_sample_repo(Path(td))
+            repo = _make_sample_repo(Path(td), "tmp")
             before_tmp = set(Path("/tmp").glob("sov-rsi-*"))
 
             ok_res = verify_lane_a_candidate(

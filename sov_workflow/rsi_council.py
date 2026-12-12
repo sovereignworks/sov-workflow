@@ -60,7 +60,7 @@ def _run_subprocess(cmd: list[str], cwd: Path, env: dict[str, str], timeout_s: f
 
 
 def _prep_run_dir(root_tmp: Path, repo_dir: Path, verify_script: str) -> tuple[Path, Path, dict[str, str]]:
-    clone, run_tmp, script_p = root_tmp / repo_dir.name, root_tmp / "tmp", root_tmp / "verify_poc.py"
+    clone, run_tmp, script_p = root_tmp / "repo", root_tmp / "tmp", root_tmp / "verify_poc.py"
     run_tmp.mkdir()
     shutil.copytree(repo_dir, clone, ignore=shutil.ignore_patterns(".git", "__pycache__", ".venv", "venv"))
     script_p.write_text(verify_script, encoding="utf-8")
