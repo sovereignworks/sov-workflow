@@ -223,7 +223,9 @@ def step_wait_ci(sha: str) -> dict[str, Any]:
 def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
     ctx = _require_ctx()
     rev: dict[str, Any] | None = None
+    attempts = 0
     for _ in range(2):
+        attempts += 1
         rev = dict(
             ctx.review_fn(
                 repo_slug=ctx.repo_slug,
@@ -240,6 +242,7 @@ def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
         if rev.get("approved") or not rev.get("retryable"):
             break
     assert rev is not None
+    rev["review_attempts"] = attempts
     return rev
 
 
@@ -349,14 +352,15 @@ def _run_attempt_once(
     _bump_phase(tel, "ci_wait", t0)
     if not ci.get("ok"):
         detail = str(ci.get("detail") or "")
-        if ci.get("status") == "timeout" or "timed out" in detail.lower() or detail.lower().startswith("ci_timeout:"):
+        is_timeout = ci.get("status") == "timeout" or (not ci.get("status") and detail.lower().startswith("ci_timeout:"))
+        if is_timeout:
             return "ci_timeout", auth, None, pr_num, "ci_timeout", ci
         return "retry", auth, None, pr_num, detail, None
     DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "review", "pr_number": pr_num})
     t0 = time.monotonic()
     rev = step_review_pr(pr_num, auth.get("review_id"))
     _bump_phase(tel, "review", t0)
-    tel["model_calls"]["review"] += 1
+    tel["model_calls"]["review"] += int(rev.get("review_attempts") or 1)
     return ("approved" if rev.get("approved") else "review_fail"), auth, rev, pr_num, str(rev.get("reason") or "changes_requested"), None
 
 
