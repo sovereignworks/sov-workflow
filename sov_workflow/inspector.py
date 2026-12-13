@@ -117,12 +117,14 @@ class WorkflowInspector:
 
             with psycopg.connect(self._dsn, connect_timeout=3) as conn:
                 rows = conn.execute("SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'wf_qa_%' ORDER BY schema_name").fetchall()
-            for (name,) in rows:
-                s = validate_schema_name(str(name))
-                if s not in found:
-                    found.append(s)
         except Exception:  # noqa: BLE001
             return self._base_schemas
+        for (name,) in rows:
+            if (cand := str(name)) not in found and cand.isascii():
+                try:
+                    found.append(validate_schema_name(cand))
+                except ValueError:
+                    continue
         self.schemas = tuple(found)
         return self.schemas
 

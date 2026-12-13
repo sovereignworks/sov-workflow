@@ -207,6 +207,7 @@ class DBOSRuntimeAndFlowsTest(unittest.TestCase):
             ship_fn=lambda *_a, **_kw: {"delivered": True, "merge_sha": "def5678", "delivery_id": "del-1"},
             oracle_fn=lambda *_a, **_kw: {"ok": True, "passed": True, "defects": []},
             verify_checks_fn=lambda _runs, **_kw: (True, []),
+            program_code="CODEX",
         )
         set_qa_runtime(ctx)
         res = run_sprint_workflow("CODEX", "sprint-demo-1", 2, True)

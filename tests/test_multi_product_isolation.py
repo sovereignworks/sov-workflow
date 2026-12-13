@@ -128,10 +128,10 @@ class TestMultiProductIsolation(unittest.TestCase):
         self.assertNotEqual(c_q, f_q)
         self.assertNotEqual(c_ver, f_ver)
         self.assertEqual(qa_runner.program_dbos_identity("FILM", "wf_qa_custom")[0], "wf_qa_custom")
-        # Distinct program codes normalizing to the same underscore form MUST NOT collide!
-        self.assertNotEqual(qa_runner.program_dbos_identity("A-B"), qa_runner.program_dbos_identity("A_B"))
-        with self.assertRaises(ValueError):
-            qa_runner.program_dbos_identity("   ")
+        # Non-canonical characters (e.g. hyphenated A-B) are rejected fail-closed so slug mapping is strictly injective!
+        for bad_prog in ("   ", "A-B", "123", "a/b"):
+            with self.assertRaises(ValueError):
+                qa_runner.program_dbos_identity(bad_prog)
 
     def test_runtime_guard_fails_closed_on_program_mismatch_without_touching_repo(self) -> None:
         touched: list[str] = []
@@ -239,7 +239,13 @@ class TestMultiProductIsolation(unittest.TestCase):
         codex_repos, film_repos = self._run_concurrent_crash_pair(dsn, dsn)
         self.assertEqual(codex_repos, {"sovereignworks/the-infinite-codex"})
         self.assertEqual(film_repos, {"sovereignworks/filmstudio"})
-        # Default Gallery WorkflowInspector must automatically discover both per-product wf_qa_* schemas!
+        # Default Gallery WorkflowInspector must automatically discover both per-product wf_qa_* schemas
+        # even if an unrelated invalidly-named schema like "wf_qa_Archive" exists in PostgreSQL!
+        import psycopg
+
+        with psycopg.connect(dsn) as conn:
+            conn.execute('CREATE SCHEMA IF NOT EXISTS "wf_qa_Archive"')
+            conn.commit()
         insp = WorkflowInspector(dsn)
         listing = insp.list_all_workflows()
         discovered = {s["schema"] for s in listing["schemas"] if s.get("initialized")}

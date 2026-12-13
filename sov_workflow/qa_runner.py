@@ -23,13 +23,11 @@ QA_SPRINT_QUEUE_NAME = "qa_sprints"
 
 
 def program_dbos_identity(program_code: str, schema: str | None = None) -> tuple[str, str, str, str]:
-    """Derive isolated per-program (schema, service_name, queue_name, app_version) for DBOS."""
+    """Derive injective isolated per-program (schema, service_name, queue_name, app_version) for DBOS."""
     raw = str(program_code or "").strip()
-    slug = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
-    if not slug:
-        raise ValueError("invalid_program_code")
-    if slug != raw.lower():
-        slug = f"{slug[:24]}_{hashlib.sha256(raw.upper().encode('utf-8')).hexdigest()[:6]}"
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", raw):
+        raise ValueError(f"invalid_program_code:{program_code!r}")
+    slug = raw.lower()
     target = str(schema or "").strip()
     return (
         validate_schema_name(f"wf_qa_{slug}" if (not target or target == "wf_qa") else target),
