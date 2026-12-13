@@ -73,6 +73,7 @@ qa_runner.set_qa_runtime(qa_runner.QARuntimeContext(
     author_fn=fake_author, review_fn=fake_review, ship_fn=fake_ship,
     verify_checks_fn=lambda *_a, **_kw: (True, "ok"), oracle_fn=fake_oracle,
     prior_delivery_fn=lambda *_a, **_kw: None, recover_pr_fn=lambda *_a, **_kw: None,
+    program_code="CANARY",
 ))
 DBOS.destroy(destroy_registry=False)
 DBOS(config=DBOSConfig(name="fi-sigkill-qa", system_database_url=f"sqlite:///{db_path}", application_version="fi-v1"))
@@ -124,6 +125,7 @@ def _make_ctx(td: str, agile: object, gh: object | None = None, **overrides: obj
         "oracle_fn": lambda **_kw: {"ok": True, "passed": True},
         "prior_delivery_fn": lambda *_a, **_kw: None,
         "recover_pr_fn": lambda *_a, **_kw: None,
+        "program_code": "CANARY",
     }
     defaults.update(overrides)
     return qa_runner.QARuntimeContext(**defaults)

@@ -24,12 +24,17 @@ QA_SPRINT_QUEUE_NAME = "qa_sprints"
 
 def program_dbos_identity(program_code: str, schema: str | None = None) -> tuple[str, str, str, str]:
     """Derive isolated per-program (schema, service_name, queue_name, app_version) for DBOS."""
-    slug = re.sub(r"[^a-z0-9]+", "_", str(program_code or "").strip().lower()).strip("_")
+    raw = str(program_code or "").strip()
+    slug = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
     if not slug:
         raise ValueError("invalid_program_code")
-    clean_schema = str(schema or "").strip()
-    resolved_schema = validate_schema_name(f"wf_qa_{slug}" if (not clean_schema or clean_schema == "wf_qa") else clean_schema)
-    return resolved_schema, f"sov-qa-loop-{slug}", f"{QA_SPRINT_QUEUE_NAME}_{slug}", f"sov-qa-{slug}-v1"
+    if slug != raw.lower():
+        slug = f"{slug[:24]}_{hashlib.sha256(raw.upper().encode('utf-8')).hexdigest()[:6]}"
+    target = str(schema or "").strip()
+    return (
+        validate_schema_name(f"wf_qa_{slug}" if (not target or target == "wf_qa") else target),
+        f"sov-qa-loop-{slug}", f"{QA_SPRINT_QUEUE_NAME}_{slug}", f"sov-qa-{slug}-v1",
+    )
 
 
 def _story_code(title: object) -> str:
@@ -118,8 +123,8 @@ def refresh_github_clients(ctx: QARuntimeContext) -> None:
 def _require_ctx(expected_program: str | None = None) -> QARuntimeContext:
     if _CTX is None:
         raise RuntimeError("qa_runtime_context_not_configured")
-    if expected_program and _CTX.program_code and _CTX.program_code.upper() != expected_program.upper():
-        raise PermissionError(f"qa_runtime_program_mismatch:{_CTX.program_code}!={expected_program}")
+    if expected_program and _CTX.program_code.strip().upper() != expected_program.strip().upper():
+        raise PermissionError(f"qa_runtime_program_mismatch:{_CTX.program_code or '<unbound>'}!={expected_program}")
     refresh_github_clients(_CTX)
     return _CTX
 

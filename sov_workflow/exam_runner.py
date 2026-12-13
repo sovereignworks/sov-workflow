@@ -286,16 +286,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-exam", description="Lane-agnostic SovWorks Deep Code & Live Throwaway Exam")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_run = sub.add_parser("run", help="Run a static, live, or full exam using any sov-agent lane")
-    p_run.add_argument("--select", help='JSON lane selector, e.g. \'{"client":"codex","model":"gpt-6.3-astra"}\'')
-    p_run.add_argument("--alias", help="Ranked alias name from sov-agent lanes.json")
-    p_run.add_argument("--repos", default=",".join(DEFAULT_REPOS))
-    p_run.add_argument("--mode", choices=("static", "live", "full"), default="full")
-    p_run.add_argument("--agent-url", default=DEFAULT_AGENT_URL)
-    p_run.add_argument("--agent-token-file", default=None)
-    p_run.add_argument("--repos-root", default=None)
-    p_run.add_argument("--deadline-s", type=float, default=420.0)
-    p_run.add_argument("--out-json", default=None)
-    p_run.add_argument("--out-md", default=None)
+    for flag, kw in (
+        ("--select", {}), ("--alias", {}), ("--repos", {"default": ",".join(DEFAULT_REPOS)}),
+        ("--mode", {"choices": ("static", "live", "full"), "default": "full"}),
+        ("--agent-url", {"default": DEFAULT_AGENT_URL}), ("--agent-token-file", {"default": None}),
+        ("--repos-root", {"default": None}), ("--deadline-s", {"type": float, "default": 420.0}),
+        ("--out-json", {"default": None}), ("--out-md", {"default": None}),
+    ):
+        p_run.add_argument(flag, **kw)  # type: ignore[arg-type]
     p_run.set_defaults(func=_cmd_run)
 
     p_cmp = sub.add_parser("compare", help="Compare multiple sov.exam.report@1 JSON files")

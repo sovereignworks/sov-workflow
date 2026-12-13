@@ -128,6 +128,8 @@ class TestMultiProductIsolation(unittest.TestCase):
         self.assertNotEqual(c_q, f_q)
         self.assertNotEqual(c_ver, f_ver)
         self.assertEqual(qa_runner.program_dbos_identity("FILM", "wf_qa_custom")[0], "wf_qa_custom")
+        # Distinct program codes normalizing to the same underscore form MUST NOT collide!
+        self.assertNotEqual(qa_runner.program_dbos_identity("A-B"), qa_runner.program_dbos_identity("A_B"))
         with self.assertRaises(ValueError):
             qa_runner.program_dbos_identity("   ")
 
@@ -150,6 +152,16 @@ class TestMultiProductIsolation(unittest.TestCase):
         )
         qa_runner.set_qa_runtime(ctx)
         with self.assertRaisesRegex(PermissionError, "qa_runtime_program_mismatch:CODEX!=FILM"):
+            qa_runner._require_ctx("FILM")
+        # Unbound context (empty program_code) MUST also fail closed!
+        qa_runner.set_qa_runtime(qa_runner.QARuntimeContext(
+            repo_slug="sovereignworks/the-infinite-codex", owner="sovereignworks", short="the-infinite-codex",
+            mirror_dir=Path("/tmp"), push_url="https://example.invalid/codex.git",
+            enrolled={"owner": "sovereignworks", "external_product_repos": ["the-infinite-codex"]},
+            agent=object(), reviewer_agent=object(), agile=GuardAgile(), agile_reviewer=GuardAgile(),
+            gh_builder=object(), gh_reviewer=object(), review_app_id=6105695,
+        ))
+        with self.assertRaisesRegex(PermissionError, "qa_runtime_program_mismatch:<unbound>!=FILM"):
             qa_runner._require_ctx("FILM")
         self.assertEqual(touched, [])
 
@@ -221,10 +233,19 @@ class TestMultiProductIsolation(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("SOV_WORKFLOW_TEST_DSN"), "SOV_WORKFLOW_TEST_DSN not set")
     def test_concurrent_two_products_same_pg17_db_isolated_schemas_with_crash_restart(self) -> None:
+        from sov_workflow.inspector import WorkflowInspector
+
         dsn = os.environ["SOV_WORKFLOW_TEST_DSN"]
         codex_repos, film_repos = self._run_concurrent_crash_pair(dsn, dsn)
         self.assertEqual(codex_repos, {"sovereignworks/the-infinite-codex"})
         self.assertEqual(film_repos, {"sovereignworks/filmstudio"})
+        # Default Gallery WorkflowInspector must automatically discover both per-product wf_qa_* schemas!
+        insp = WorkflowInspector(dsn)
+        listing = insp.list_all_workflows()
+        discovered = {s["schema"] for s in listing["schemas"] if s.get("initialized")}
+        self.assertTrue({"wf_qa_codex", "wf_qa_film"} <= discovered, listing["schemas"])
+        wf_schemas = {w["schema"] for w in listing["workflows"]}
+        self.assertTrue({"wf_qa_codex", "wf_qa_film"} <= wf_schemas, listing["workflows"])
 
 
 if __name__ == "__main__":

@@ -104,12 +104,31 @@ class WorkflowInspector:
         self._dsn = reader_dsn.strip()
         if not self._dsn:
             raise ValueError("workflow_reader_dsn_required")
-        self.schemas = tuple(validate_schema_name(s) for s in schemas)
+        self._base_schemas = tuple(validate_schema_name(s) for s in schemas)
+        self.schemas = self._base_schemas
         self._clients: dict[str, DBOSClient] = {}
+
+    def _discover_schemas(self) -> tuple[str, ...]:
+        if "wf_qa" not in self._base_schemas or not self._dsn.startswith(("postgres://", "postgresql://")):
+            return self._base_schemas
+        found = list(self._base_schemas)
+        try:
+            import psycopg
+
+            with psycopg.connect(self._dsn, connect_timeout=3) as conn:
+                rows = conn.execute("SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'wf_qa_%' ORDER BY schema_name").fetchall()
+            for (name,) in rows:
+                s = validate_schema_name(str(name))
+                if s not in found:
+                    found.append(s)
+        except Exception:  # noqa: BLE001
+            return self._base_schemas
+        self.schemas = tuple(found)
+        return self.schemas
 
     def _client_for(self, schema: str) -> DBOSClient:
         s = validate_schema_name(schema)
-        if s not in self.schemas:
+        if s not in self.schemas and s not in self._discover_schemas():
             raise ValueError(f"unknown_workflow_schema:{s}")
         cli = self._clients.get(s)
         if cli is None:
@@ -122,12 +141,13 @@ class WorkflowInspector:
         return cli
 
     def list_all_workflows(self, *, limit_per_schema: int = 25, schema_filter: str = "") -> dict[str, Any]:
-        target_schemas = (validate_schema_name(schema_filter),) if schema_filter else self.schemas
+        active = self._discover_schemas()
+        target_schemas = (validate_schema_name(schema_filter),) if schema_filter else active
         schema_info: list[dict[str, Any]] = []
         rows: list[dict[str, Any]] = []
         counts: dict[str, int] = {"total": 0, "active": 0, "succeeded": 0, "failed": 0}
         for s in target_schemas:
-            if s not in self.schemas:
+            if s not in active:
                 continue
             try:
                 wfs = self._client_for(s).list_workflows(limit=limit_per_schema, sort_desc=True, load_input=False, load_output=False)
@@ -150,7 +170,7 @@ class WorkflowInspector:
 
     def get_workflow_detail(self, schema: str, workflow_id: str) -> dict[str, Any] | None:
         s = validate_schema_name(schema)
-        if s not in self.schemas or not _WF_ID_RE.match(workflow_id):
+        if (s not in self.schemas and s not in self._discover_schemas()) or not _WF_ID_RE.match(workflow_id):
             return None
         cli = self._client_for(s)
         wfs = cli.list_workflows(workflow_ids=[workflow_id], load_input=False, load_output=False)
