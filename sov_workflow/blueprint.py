@@ -493,44 +493,28 @@ def generate_whole_app_blueprint(
 
     repair_errors: list[str] | None = None
     validated_bp: dict[str, Any] | None = None
-    coverage: dict[str, Any] = {}
-    last_run: dict[str, Any] = {}
+    coverage, last_run = {}, {}
 
     for _attempt in range(2):
         prompt = _build_blueprint_prompt(
-            program_code=program_code,
-            repo_slug=repo_slug,
-            mvps=mvps,
-            backlog_summary=backlog_summary,
-            expected_epics=expected_epics,
-            previous_record=prev_record,
-            human_feedback=human_feedback,
-            repair_errors=repair_errors,
+            program_code=program_code, repo_slug=repo_slug, mvps=mvps, backlog_summary=backlog_summary,
+            expected_epics=expected_epics, previous_record=prev_record, human_feedback=human_feedback, repair_errors=repair_errors,
         )
-        select_spec: dict[str, Any] = {"review_tier": "top"}
-        if select_family:
-            select_spec["family"] = select_family
-        if select_model:
-            select_spec["model"] = select_model
-        payload = {
-            "prompt": prompt,
-            "input_tiers": ["external_ok"],
-            "writable_workspace": False,
-            "workspace_repo": short,
-            "workspace_ref": "main",
-            "target_repo": repo_slug,
-            "select": select_spec,
-            "timeout_s": timeout_s,
-            "wait_s": 60,
-        }
-        last_run = _agent_call_and_wait(agent_url, agent_token, payload, max_wait_s=timeout_s + 30.0)
+        select_spec = {"review_tier": "top", **{k: v for k, v in (("family", select_family), ("model", select_model)) if v}}
+        last_run = _agent_call_and_wait(
+            agent_url, agent_token,
+            {
+                "prompt": prompt, "input_tiers": ["external_ok"], "writable_workspace": False,
+                "workspace_repo": short, "workspace_ref": "main", "target_repo": repo_slug,
+                "select": select_spec, "timeout_s": timeout_s, "wait_s": 60,
+            },
+            max_wait_s=timeout_s + 30.0,
+        )
         if last_run.get("state") != "done":
             return {
-                "ok": False,
-                "stage": "blueprint",
+                "ok": False, "stage": "blueprint",
                 "error": f"agent_call_failed:{last_run.get('state')}:{str(last_run.get('error') or '')[:200]}",
-                "call_id": last_run.get("id"),
-                "lane_key": last_run.get("lane_key"),
+                "call_id": last_run.get("id"), "lane_key": last_run.get("lane_key"),
             }
         try:
             parsed = _extract_json_block(str(last_run.get("answer") or ""))
@@ -539,55 +523,37 @@ def generate_whole_app_blueprint(
             continue
         ok, errs, cov = validate_blueprint_payload(parsed, expected_epics=expected_epics)
         if ok:
-            validated_bp = parsed
-            coverage = cov
+            validated_bp, coverage = parsed, cov
             break
         repair_errors = errs
 
     if validated_bp is None:
         return {
-            "ok": False,
-            "stage": "blueprint",
-            "error": "blueprint_validation_failed",
-            "validation_errors": repair_errors or [],
-            "call_id": last_run.get("id"),
-            "lane_key": last_run.get("lane_key"),
+            "ok": False, "stage": "blueprint", "error": "blueprint_validation_failed",
+            "validation_errors": repair_errors or [], "call_id": last_run.get("id"), "lane_key": last_run.get("lane_key"),
         }
 
-    if target_version is not None:
-        if target_version < 1:
-            raise ValueError(f"invalid_target_version:{target_version}")
-        new_version = int(target_version)
-    else:
-        new_version = (int(prev_record.get("version") or 0) + 1) if prev_record else 1
-    history = list((prev_record or {}).get("history") or [])
-    now = _now_utc()
+    if target_version is not None and target_version < 1:
+        raise ValueError(f"invalid_target_version:{target_version}")
+    new_version = int(target_version) if target_version is not None else ((int(prev_record.get("version") or 0) + 1) if prev_record else 1)
+    history, now = list((prev_record or {}).get("history") or []), _now_utc()
     model_used = str(last_run.get("lane_key") or select_model or "top")
     history.append({
-        "version": new_version,
-        "model": model_used,
-        "call_id": str(last_run.get("id") or ""),
-        "created_at": now,
-        "revision_summary": str(validated_bp.get("revision_summary") or "Whole-App Visual Blueprint"),
+        "version": new_version, "model": model_used, "call_id": str(last_run.get("id") or ""),
+        "created_at": now, "revision_summary": str(validated_bp.get("revision_summary") or "Whole-App Visual Blueprint"),
     })
-    record = {
-        "schema_version": 1,
-        "program": program_code,
-        "repo": repo_slug,
-        "version": new_version,
-        "model": model_used,
-        "call_id": str(last_run.get("id") or ""),
-        "updated_at": now,
-        "coverage": coverage,
-        "blueprint": validated_bp,
-        "history": history[-20:],
+    record: dict[str, Any] = {
+        "schema_version": 1, "program": program_code, "repo": repo_slug, "version": new_version,
+        "model": model_used, "call_id": str(last_run.get("id") or ""), "updated_at": now,
+        "coverage": coverage, "blueprint": validated_bp, "history": history[-20:],
     }
     html_text = render_blueprint_html(record)
     _atomic_write_text(html_out, html_text, mode=0o644)
     pw_res = verify_blueprint_html_playwright(html_out) if verify_playwright else {"verified": False, "skipped": True}
-    record["playwright_verification"] = pw_res
-    record["html_path"] = str(html_out)
-    record["html_sha256"] = hashlib.sha256(html_text.encode("utf-8")).hexdigest()
+    record.update({
+        "playwright_verification": pw_res, "html_path": str(html_out),
+        "html_sha256": hashlib.sha256(html_text.encode("utf-8")).hexdigest(),
+    })
     _atomic_write_text(blueprint_json_out, json.dumps(record, indent=2) + "\n", mode=0o644)
 
     return {
@@ -610,41 +576,26 @@ def generate_whole_app_blueprint(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-workflow-blueprint")
-    parser.add_argument("--program", required=True)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file", required=True)
-    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--blueprint-json-out", required=True)
-    parser.add_argument("--html-out", required=True)
-    parser.add_argument("--prior-blueprint-json", default="")
-    parser.add_argument("--target-version", type=int, default=None)
-    parser.add_argument("--select-family", default="google")
-    parser.add_argument("--select-model", default="gemini-4-neon-high")
-    parser.add_argument("--human-feedback", default="")
-    parser.add_argument("--timeout-s", type=float, default=900.0)
-    parser.add_argument("--skip-playwright-verify", action="store_true")
+    for flag, kw in (
+        ("--program", {"required": True}), ("--repo", {"required": True}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {"required": True}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agent-token-file", {"required": True}),
+        ("--blueprint-json-out", {"required": True}), ("--html-out", {"required": True}),
+        ("--prior-blueprint-json", {"default": ""}), ("--target-version", {"type": int, "default": None}),
+        ("--select-family", {"default": "google"}), ("--select-model", {"default": "gemini-4-neon-high"}),
+        ("--human-feedback", {"default": ""}), ("--timeout-s", {"type": float, "default": 900.0}),
+        ("--skip-playwright-verify", {"action": "store_true"}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
-
-    agile_tok = Path(args.agile_token_file).read_text(encoding="utf-8").strip()
-    agent_tok = Path(args.agent_token_file).read_text(encoding="utf-8").strip()
     res = generate_whole_app_blueprint(
-        program_code=args.program,
-        repo_slug=args.repo,
-        agile_url=args.agile_url,
-        agile_token=agile_tok,
-        agent_url=args.agent_url,
-        agent_token=agent_tok,
-        blueprint_json_out=Path(args.blueprint_json_out),
-        html_out=Path(args.html_out),
+        program_code=args.program, repo_slug=args.repo, agile_url=args.agile_url,
+        agile_token=Path(args.agile_token_file).read_text(encoding="utf-8").strip(),
+        agent_url=args.agent_url, agent_token=Path(args.agent_token_file).read_text(encoding="utf-8").strip(),
+        blueprint_json_out=Path(args.blueprint_json_out), html_out=Path(args.html_out),
         prior_blueprint_json=Path(args.prior_blueprint_json) if args.prior_blueprint_json else None,
-        target_version=args.target_version,
-        select_family=args.select_family,
-        select_model=args.select_model,
-        human_feedback=args.human_feedback,
-        timeout_s=args.timeout_s,
-        verify_playwright=not args.skip_playwright_verify,
+        target_version=args.target_version, select_family=args.select_family, select_model=args.select_model,
+        human_feedback=args.human_feedback, timeout_s=args.timeout_s, verify_playwright=not args.skip_playwright_verify,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

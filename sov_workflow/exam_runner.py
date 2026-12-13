@@ -182,40 +182,27 @@ def run_exam(
     root = resolve_repos_root(repos_root)
     submit = call_fn or submit_agent_call
     tok = token if token is not None else load_agent_token()
-    stage1_meta: dict[str, Any] = {}
-    stage2_meta: dict[str, Any] = {}
-    stage_errors: list[str] = []
-    grounded_findings: list[dict[str, Any]] = []
-    verified_pocs: list[dict[str, Any]] = []
+    stage1_meta, stage2_meta = {}, {}
+    stage_errors, grounded_findings, verified_pocs, raw_pocs = [], [], [], []
+    ws_repos = [{"repo": r, "ref": "main"} for r in repos]
 
     if mode in ("static", "full"):
-        s1_payload = {
-            "prompt": build_static_prompt(repos),
-            "select": select,
-            "workspace_repos": [{"repo": r, "ref": "main"} for r in repos],
-            "writable_workspace": False,
-            "wait_s": 55.0,
-            "deadline_s": deadline_s,
-        }
-        s1_call = submit(agent_url, tok, s1_payload, poll_timeout_s=deadline_s + 30.0)
+        s1_call = submit(agent_url, tok, {
+            "prompt": build_static_prompt(repos), "select": select, "workspace_repos": ws_repos,
+            "writable_workspace": False, "wait_s": 55.0, "deadline_s": deadline_s,
+        }, poll_timeout_s=deadline_s + 30.0)
         stage1_meta = _meta_from_call(s1_call)
         s1_parsed = extract_json_payload(str(s1_call.get("answer") or ""))
         if err1 := _stage_error("stage1", s1_call, s1_parsed, "findings"):
             stage_errors.append(err1)
         grounded_findings = verify_grounding(_extract_dict_list(s1_parsed, "findings"), root)
 
-    raw_pocs: list[dict[str, Any]] = []
     if mode in ("live", "full"):
         with sandbox_factory(repos_root=root, start_shell=True) as live_manifest:
-            s2_payload = {
-                "prompt": build_live_prompt(live_manifest, grounded_findings),
-                "select": select,
-                "workspace_repos": [{"repo": r, "ref": "main"} for r in repos],
-                "writable_workspace": False,
-                "wait_s": 55.0,
-                "deadline_s": deadline_s,
-            }
-            s2_call = submit(agent_url, tok, s2_payload, poll_timeout_s=deadline_s + 30.0)
+            s2_call = submit(agent_url, tok, {
+                "prompt": build_live_prompt(live_manifest, grounded_findings), "select": select,
+                "workspace_repos": ws_repos, "writable_workspace": False, "wait_s": 55.0, "deadline_s": deadline_s,
+            }, poll_timeout_s=deadline_s + 30.0)
             stage2_meta = _meta_from_call(s2_call)
             s2_parsed = extract_json_payload(str(s2_call.get("answer") or ""))
             if err2 := _stage_error("stage2", s2_call, s2_parsed, "pocs"):
@@ -240,22 +227,13 @@ def run_exam(
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    if args.alias:
-        selector: dict[str, Any] = {"alias": args.alias}
-    elif args.select:
-        selector = json.loads(args.select)
-    else:
+    selector: dict[str, Any] = {"alias": args.alias} if args.alias else (json.loads(args.select) if args.select else {})
+    if not selector:
         raise SystemExit("Pass --select '<json>' or --alias <name>")
-    repos = [r.strip() for r in args.repos.split(",") if r.strip()]
-    tok = load_agent_token(args.agent_token_file)
     report = run_exam(
-        select=selector,
-        repos=repos,
-        mode=args.mode,
-        agent_url=args.agent_url,
-        token=tok,
-        repos_root=Path(args.repos_root) if args.repos_root else None,
-        deadline_s=args.deadline_s,
+        select=selector, repos=[r.strip() for r in args.repos.split(",") if r.strip()], mode=args.mode,
+        agent_url=args.agent_url, token=load_agent_token(args.agent_token_file),
+        repos_root=Path(args.repos_root) if args.repos_root else None, deadline_s=args.deadline_s,
     )
     md = render_markdown_report(report)
     if args.out_json:
@@ -267,8 +245,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
-    reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports]
-    comp = compare_exam_reports(reports)
+    comp = compare_exam_reports([json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports])
     sys.stdout.write(json.dumps(comp, indent=2) + "\n" if args.json else render_comparison_markdown(comp))
     return 0
 
@@ -285,27 +262,24 @@ def _cmd_verify_live(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-exam", description="Lane-agnostic SovWorks Deep Code & Live Throwaway Exam")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    p_run = sub.add_parser("run", help="Run a static, live, or full exam using any sov-agent lane")
-    for flag, kw in (
-        ("--select", {}), ("--alias", {}), ("--repos", {"default": ",".join(DEFAULT_REPOS)}),
-        ("--mode", {"choices": ("static", "live", "full"), "default": "full"}),
-        ("--agent-url", {"default": DEFAULT_AGENT_URL}), ("--agent-token-file", {"default": None}),
-        ("--repos-root", {"default": None}), ("--deadline-s", {"type": float, "default": 420.0}),
-        ("--out-json", {"default": None}), ("--out-md", {"default": None}),
+    for name, help_text, func, specs in (
+        ("run", "Run a static, live, or full exam using any sov-agent lane", _cmd_run, (
+            ("--select", {}), ("--alias", {}), ("--repos", {"default": ",".join(DEFAULT_REPOS)}),
+            ("--mode", {"choices": ("static", "live", "full"), "default": "full"}),
+            ("--agent-url", {"default": DEFAULT_AGENT_URL}), ("--agent-token-file", {"default": None}),
+            ("--repos-root", {"default": None}), ("--deadline-s", {"type": float, "default": 420.0}),
+            ("--out-json", {"default": None}), ("--out-md", {"default": None}),
+        )),
+        ("compare", "Compare multiple sov.exam.report@1 JSON files", _cmd_compare, (("reports", {"nargs": "+"}), ("--json", {"action": "store_true"}))),
+        ("verify-live", "Run $0 deterministic post-merge PoC regression battery against a throwaway stack", _cmd_verify_live, (
+            ("--repos-root", {"default": None}),
+            ("--agent-only", {"action": "store_true", "help": "Verify only throwaway sov-agent checks (skip sov-shell)"}),
+        )),
     ):
-        p_run.add_argument(flag, **kw)  # type: ignore[arg-type]
-    p_run.set_defaults(func=_cmd_run)
-
-    p_cmp = sub.add_parser("compare", help="Compare multiple sov.exam.report@1 JSON files")
-    p_cmp.add_argument("reports", nargs="+")
-    p_cmp.add_argument("--json", action="store_true")
-    p_cmp.set_defaults(func=_cmd_compare)
-
-    p_vl = sub.add_parser("verify-live", help="Run $0 deterministic post-merge PoC regression battery against a throwaway stack")
-    p_vl.add_argument("--repos-root", default=None)
-    p_vl.add_argument("--agent-only", action="store_true", help="Verify only throwaway sov-agent checks (skip sov-shell)")
-    p_vl.set_defaults(func=_cmd_verify_live)
-
+        sp = sub.add_parser(name, help=help_text)
+        for flag, kw in specs:
+            sp.add_argument(flag, **kw)  # type: ignore[arg-type]
+        sp.set_defaults(func=func)
     args = parser.parse_args(argv)
     return int(args.func(args))
 
