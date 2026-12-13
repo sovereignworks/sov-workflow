@@ -7,10 +7,22 @@ from pathlib import Path
 from typing import Any
 
 from dbos import SetWorkflowID
-from sov_qa.quality_gate import classify_oracle_failure
 
 from sov_workflow import qa_runner
 from sov_workflow.runtime import compute_sprint_autonomy_report, launch_service_dbos
+
+try:
+    from sov_qa.quality_gate import classify_oracle_failure as _classify_oracle_failure
+except ImportError:
+    def _classify_oracle_failure(oracle_res: dict[str, Any]) -> tuple[str, bool, str]:
+        if not oracle_res.get("ok"):
+            return "infra_or_reviewer_failure", False, str(oracle_res.get("reason") or "infra")
+        if "connection refused" in str(oracle_res.get("summary") or "").lower():
+            return "env_or_bad_test", False, str(oracle_res.get("summary") or "env")
+        repro = [d for d in (oracle_res.get("defects") or []) if isinstance(d, dict) and all(str(d.get(k) or "").strip() for k in ("repro", "expected", "actual"))]
+        if repro:
+            return "product_defect", True, f"{repro[0]['repro']} -> {repro[0]['actual']}"
+        return "ambiguous_or_unreproduced", False, "no_reproduced_product_defect"
 
 
 class _AgileStub:
@@ -76,7 +88,7 @@ def _base_ctx(td: str, agile: _AgileStub, **overrides: Any) -> qa_runner.QARunti
         "verify_checks_fn": lambda runs, required_checks: (True, []),
         "prior_delivery_fn": lambda agile, sid, repo: None,
         "recover_pr_fn": lambda gh, agile, owner, short, sid, **kw: None,
-        "classify_oracle_fn": classify_oracle_failure,
+        "classify_oracle_fn": _classify_oracle_failure,
         "rebase_fn": lambda *a, **k: {"ok": False, "reason": "text_conflict", "conflict_files": ["app.py"]},
     }
     defaults.update(overrides)
@@ -359,6 +371,30 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
             self.assertEqual(author_c[0], 0)  # Budget respected across restart!
             self.assertEqual(res_c["blocker"]["next_owner"], "architect")
             self.assertEqual(res_c["oracle"]["budget"]["used"], 1)
+
+    def test_backward_compat_fails_closed_against_legacy_sov_qa_signatures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agile = _AgileStub([{"id": "st-leg", "title": "P3-09 Legacy", "status": "ready"}])
+
+            def legacy_author(
+                story: dict[str, Any], *, repo_slug: str, mirror_dir: Any, push_url: str, enrolled: dict[str, Any],
+                agent: Any, agile: Any, gh: Any, pr_number: int | None, select: Any, require_bwrap: bool, initial_feedback: str,
+            ) -> dict[str, Any]:
+                return {"ok": True, "pr_number": 55, "commit_sha": "a" * 40, "review_id": "rev-leg"}
+
+            def legacy_recover(gh: Any, agile: Any, owner: str, short: str, sid: str) -> None:
+                return None
+
+            ctx = _base_ctx(
+                td, agile, author_fn=legacy_author, recover_pr_fn=legacy_recover,
+                review_fn=lambda **kw: {"approved": True, "author_family": "openai"},
+                ship_fn=lambda **kw: {"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "del-leg"},
+                oracle_fn=lambda **kw: {"ok": True, "passed": False, "summary": "bug", "defects": [{"title": "b", "repro": "GET /x", "expected": "1", "actual": "2"}]},
+            )
+            res = _run_wf(td, "p3-leg", ctx, wf_id="wf-leg-1")
+            self.assertTrue(res["paused"])
+            self.assertEqual(res["reason"], "oracle_repair_failed")
+            self.assertEqual(res["oracle"]["repair_author"]["reason"], "author_fn_missing_phase3_kwargs")
 
 
 if __name__ == "__main__":

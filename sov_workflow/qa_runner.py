@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import inspect
 import json
 import re
 import subprocess
@@ -105,11 +106,17 @@ def step_check_prior_delivery(story_id: str) -> dict[str, Any] | None:
     return (ctx.prior_delivery_fn or importlib.import_module("sov_qa.loop").already_delivered)(ctx.agile, story_id, f"{ctx.owner}/{ctx.short}")
 
 
+def _supports_kw(fn: Any, name: str) -> bool:
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in inspect.signature(fn).parameters.values())
+
+
 @DBOS.step()
 def step_find_open_pr(story_id: str, branch_name: str = "") -> dict[str, Any] | None:
     ctx = _require_ctx()
     fn = ctx.recover_pr_fn or importlib.import_module("sov_qa.loop").recover_story_pr
-    return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id, branch_name=branch_name) if branch_name else fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id)
+    if branch_name:
+        return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id, branch_name=branch_name) if _supports_kw(fn, "branch_name") else None
+    return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id)
 
 
 @DBOS.step()
@@ -131,6 +138,8 @@ def step_author_story(
             ("require_red_green", True if require_red_green else None),
         ) if v
     }
+    if any(not _supports_kw(ctx.author_fn, k) for k in extra):
+        return {"ok": False, "reason": "author_fn_missing_phase3_kwargs"}
     if ctx.execution_mode != "autonomous_sprint" or decision_brief:
         extra.update({"execution_mode": ctx.execution_mode, "decision_brief": decision_brief})
     return dict(
@@ -146,8 +155,10 @@ def step_author_story(
 @DBOS.step()
 def step_try_clean_rebase(branch: str, base_branch: str = "main") -> dict[str, Any]:
     ctx = _require_ctx()
-    fn = ctx.rebase_fn or importlib.import_module("sov_qa.ship").try_clean_rebase
-    return dict(fn(ctx.mirror_dir, push_url=ctx.push_url, branch=branch, base_branch=base_branch, git_token=getattr(ctx.gh_builder, "token", None)))
+    fn = ctx.rebase_fn or getattr(importlib.import_module("sov_qa.ship"), "try_clean_rebase", None)
+    return {"ok": False, "reason": "rebase_helper_unavailable"} if fn is None else dict(
+        fn(ctx.mirror_dir, push_url=ctx.push_url, branch=branch, base_branch=base_branch, git_token=getattr(ctx.gh_builder, "token", None))
+    )
 
 
 @DBOS.step()
@@ -168,20 +179,12 @@ def step_mirror_sync() -> dict[str, Any]:
 
 @DBOS.step()
 def step_wait_ci(sha: str) -> dict[str, Any]:
-    ctx = _require_ctx()
-    deadline = time.monotonic() + ctx.ci_timeout_s
+    ctx, deadline = _require_ctx(), time.monotonic() + _require_ctx().ci_timeout_s
     while time.monotonic() < deadline:
         runs = ctx.gh_builder.list_check_runs(ctx.owner, ctx.short, sha)
-        ok, _ = ctx.verify_checks_fn(runs, required_checks={ctx.ci_check: {ctx.github_actions_app_id}})
-        if ok:
+        if ctx.verify_checks_fn(runs, required_checks={ctx.ci_check: {ctx.github_actions_app_id}})[0]:
             return {"ok": True, "status": "passed", "detail": "ci_passed"}
-        failed = [
-            c for c in runs
-            if c.get("name") == ctx.ci_check
-            and c.get("app_id") == ctx.github_actions_app_id
-            and c.get("status") == "completed"
-            and c.get("conclusion") != "success"
-        ]
+        failed = [c for c in runs if c.get("name") == ctx.ci_check and c.get("app_id") == ctx.github_actions_app_id and c.get("status") == "completed" and c.get("conclusion") != "success"]
         if failed:
             job_id = int(failed[-1].get("id") or 0)
             log_tail = ctx.gh_builder.get_job_logs(ctx.owner, ctx.short, job_id) if job_id and hasattr(ctx.gh_builder, "get_job_logs") else ""
@@ -193,29 +196,19 @@ def step_wait_ci(sha: str) -> dict[str, Any]:
 
 @DBOS.step()
 def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
-    ctx = _require_ctx()
-    rev: dict[str, Any] | None = None
-    attempts = 0
-    for _ in range(2):
-        attempts += 1
+    ctx, rev, attempts = _require_ctx(), None, 0
+    for attempts in (1, 2):
         rev = dict(
             ctx.review_fn(
-                repo_slug=ctx.repo_slug,
-                pr_number=pr_number,
-                enrolled=ctx.enrolled,
-                gh=ctx.gh_reviewer,
-                agent=ctx.reviewer_agent,
-                agile=ctx.agile_reviewer,
-                review_id=review_id,
-                reviewer_id=ctx.reviewer_id,
-                ledger_path=ctx.ledger_path,
+                repo_slug=ctx.repo_slug, pr_number=pr_number, enrolled=ctx.enrolled, gh=ctx.gh_reviewer,
+                agent=ctx.reviewer_agent, agile=ctx.agile_reviewer, review_id=review_id,
+                reviewer_id=ctx.reviewer_id, ledger_path=ctx.ledger_path,
             )
         )
         if rev.get("approved") or not rev.get("retryable"):
             break
     assert rev is not None
-    rev["review_attempts"] = attempts
-    return rev
+    return {**rev, "review_attempts": attempts}
 
 
 @DBOS.step()
@@ -344,9 +337,7 @@ def _author_and_review_story(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int | None, str, dict[str, Any] | None, bool]:
     if open_pr is not None and open_pr.get("merged"):
         return open_pr, {"approved": True, "author_family": open_pr.get("author_family")}, int(open_pr["pr_number"]), "", None, True
-    pr_number: int | None = None
-    feedback, auth, rev, last_fail_reason, recovered = "", None, None, "author_failed", open_pr is not None
-    limit = max(1, max_story_attempts)
+    pr_number, feedback, auth, rev, last_fail_reason, recovered, limit = None, "", None, None, "author_failed", open_pr is not None, max(1, max_story_attempts)
     for attempt in range(1, limit + 1):
         outcome, auth, rev, pr_number, detail, aux = _run_attempt_once(
             program_code, sprint_id, story, sid=sid, attempt=attempt, open_pr=open_pr,
@@ -450,7 +441,9 @@ def _oracle_with_bounded_repair(
     oracle_res = _run_timed_oracle(sid, delivery_id, author_family, deferred, tel)
     if oracle_res.get("ok") and oracle_res.get("passed"):
         return oracle_res, merge_sha, delivery_id, False, None
-    classify = ctx.classify_oracle_fn or importlib.import_module("sov_qa.quality_gate").classify_oracle_failure
+    classify = ctx.classify_oracle_fn or getattr(importlib.import_module("sov_qa.quality_gate"), "classify_oracle_failure", None)
+    if classify is None:
+        return oracle_res, merge_sha, delivery_id, False, "oracle_classifier_unavailable"
     cls, eligible, detail = classify(oracle_res)
     if not eligible:
         return oracle_res, merge_sha, delivery_id, False, f"oracle_{cls}"
