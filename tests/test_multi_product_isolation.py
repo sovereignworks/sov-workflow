@@ -12,7 +12,6 @@ from typing import Any
 
 from sov_workflow import qa_runner
 
-
 _CONCURRENT_WORKER = """
 import json, os, sys, time
 from pathlib import Path

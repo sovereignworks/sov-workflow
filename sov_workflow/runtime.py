@@ -1,9 +1,12 @@
 """DBOS Transact runtime helpers, DSN/schema validation, partitioned queues, and signal wrappers."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,86 @@ from dbos import (
 )
 
 DEFAULT_WORKFLOW_SCHEMAS: tuple[str, ...] = ("wf_control", "wf_qa", "wf_council")
+EXECUTION_MODES: tuple[str, ...] = ("autonomous_sprint", "architect_direct")
+
+
+def validate_execution_mode(mode: str | None) -> str:
+    """Validate execution_mode against explicit opt-in modes (default autonomous_sprint)."""
+    val = str(mode or "autonomous_sprint").strip()
+    if val not in EXECUTION_MODES:
+        raise ValueError(f"invalid_execution_mode:{val!r}")
+    return val
+
+
+def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, Any]:
+    """Load and validate an immutable sov.sprint.binding@1 record written by sov-control."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != "sov.sprint.binding@1":
+        raise ValueError("invalid_execution_binding_schema")
+    if str(data.get("program") or "") != expected_program or not str(data.get("sprint_id") or "").strip():
+        raise ValueError(f"execution_binding_program_mismatch:{data.get('program')}!={expected_program}")
+    cpath_raw, want_sha = str(data.get("oracle_contract_path") or "").strip(), str(data.get("oracle_contract_sha256") or "").strip()
+    if cpath_raw and want_sha:
+        cpath = Path(cpath_raw)
+        if not cpath.is_file() or hashlib.sha256(cpath.read_bytes()).hexdigest() != want_sha:
+            raise ValueError("execution_binding_contract_sha_mismatch")
+    if data.get("execution_mode"):
+        validate_execution_mode(str(data["execution_mode"]))
+    return data
+
+
+def apply_execution_binding(args: Any) -> str | None:
+    """Apply immutable execution_binding overrides onto parsed CLI args and return bound sprint_id."""
+    bound_sprint_id: str | None = args.sprint_id
+    if not args.execution_binding:
+        return bound_sprint_id
+    binding = load_execution_binding(Path(args.execution_binding), expected_program=args.program)
+    if binding.get("oracle_contract_path"):
+        args.oracle_contract = str(binding["oracle_contract_path"])
+    if binding.get("execution_mode"):
+        args.execution_mode = str(binding["execution_mode"])
+    if binding.get("stop_before_merge"):
+        args.stop_before_merge = True
+    return str(binding["sprint_id"])
+
+
+def new_sprint_telemetry(execution_mode: str = "autonomous_sprint") -> dict[str, Any]:
+    return {
+        "execution_mode": execution_mode, "started_at": utc_now_iso(),
+        "autonomous_completions": 0, "auto_recovered_failures": 0, "escalations_paused": 0,
+        "neon_interventions": 0, "human_interventions": 0,
+        "phase_timings_s": {"coding": 0.0, "ci_wait": 0.0, "review": 0.0, "ship": 0.0, "oracle": 0.0},
+        "model_calls": {"author": 0, "review": 0, "oracle": 0},
+        "usage": [], "stage_timestamps": {},
+    }
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def load_prior_brief_from_agile(agile: Any, story_ids: list[str]) -> str:
+    """Cold-read the most recent persisted decision brief (`kind='brief'`) across prior sprint stories."""
+    for sid in reversed(story_ids):
+        try:
+            hist = agile.rpc("story_history", story_id=sid) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        for ev in reversed(list(hist.get("evidence") or [])):
+            if isinstance(ev, dict) and ev.get("kind") == "brief" and str(ev.get("summary") or "").strip():
+                return str(ev["summary"]).strip()[:1600]
+    return ""
+
+
+def collect_stage_usage(tel: dict[str, Any], *, stage: str, items: list[dict[str, Any]] | None) -> None:
+    """Append actual model/lane/token usage records into sprint telemetry."""
+    usage_list = tel.setdefault("usage", [])
+    keys = ("call_id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens")
+    for item in items or []:
+        if isinstance(item, dict):
+            rec = {k: item[k] for k in keys if item.get(k) is not None}
+            if rec:
+                usage_list.append({"stage": stage, **rec})
 
 _SCHEMA_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")

@@ -540,22 +540,18 @@ def run_lunduke_exploration(cfg: ExploreConfig) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SOTA Exploratory Lunduke Loop (Playwright)")
-    parser.add_argument("--app-name", required=True)
-    parser.add_argument("--url", required=True)
-    parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--max-steps", type=int, default=18)
-    parser.add_argument("--viewports", default="desktop,phone")
-    parser.add_argument("--persona", default="chaotic-author")
+    for flag, kw in (
+        ("--app-name", {"required": True}), ("--url", {"required": True}), ("--out-dir", {"required": True}),
+        ("--max-steps", {"type": int, "default": 18}), ("--viewports", {"default": "desktop,phone"}),
+        ("--persona", {"default": "chaotic-author"}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     vps = tuple(v.strip() for v in args.viewports.split(",") if v.strip() in VIEWPORTS)
     report = run_lunduke_exploration(
         ExploreConfig(
-            app_name=args.app_name,
-            start_url=args.url,
-            out_dir=Path(args.out_dir),
-            max_steps=args.max_steps,
-            viewports=vps or ("desktop",),
-            persona=args.persona,
+            app_name=args.app_name, start_url=args.url, out_dir=Path(args.out_dir),
+            max_steps=args.max_steps, viewports=vps or ("desktop",), persona=args.persona,
         )
     )
     print(json.dumps(report, indent=2))

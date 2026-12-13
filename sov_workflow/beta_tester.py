@@ -420,35 +420,23 @@ def run_beta_evaluation(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-workflow-beta-tester")
-    parser.add_argument("--program", required=True)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--uat-url", required=True)
-    parser.add_argument("--uat-auth-file", default="")
-    parser.add_argument("--persona-file", required=True)
-    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--html-out", required=True)
-    parser.add_argument("--json-out", required=True)
-    parser.add_argument("--screenshots-dir", required=True)
-    parser.add_argument("--select-family", default="anthropic")
-    parser.add_argument("--select-model", default="claude-fable-5-2")
+    for flag, kw in (
+        ("--program", {"required": True}), ("--repo", {"required": True}),
+        ("--uat-url", {"required": True}), ("--uat-auth-file", {"default": ""}),
+        ("--persona-file", {"required": True}), ("--agent-url", {"default": "http://127.0.0.1:18790"}),
+        ("--agent-token-file", {"required": True}), ("--html-out", {"required": True}),
+        ("--json-out", {"required": True}), ("--screenshots-dir", {"required": True}),
+        ("--select-family", {"default": "anthropic"}), ("--select-model", {"default": "claude-fable-5-2"}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
-
-    spec = json.loads(Path(args.persona_file).read_text(encoding="utf-8"))
-    tok = Path(args.agent_token_file).read_text(encoding="utf-8").strip()
     res = run_beta_evaluation(
-        program_code=args.program,
-        repo_slug=args.repo,
-        uat_url=args.uat_url,
+        program_code=args.program, repo_slug=args.repo, uat_url=args.uat_url,
         uat_auth_file=Path(args.uat_auth_file) if args.uat_auth_file else None,
-        persona_spec=spec,
-        agent_url=args.agent_url,
-        agent_token=tok,
-        html_out=Path(args.html_out),
-        json_out=Path(args.json_out),
-        screenshots_dir=Path(args.screenshots_dir),
-        select_family=args.select_family,
-        select_model=args.select_model,
+        persona_spec=json.loads(Path(args.persona_file).read_text(encoding="utf-8")),
+        agent_url=args.agent_url, agent_token=Path(args.agent_token_file).read_text(encoding="utf-8").strip(),
+        html_out=Path(args.html_out), json_out=Path(args.json_out), screenshots_dir=Path(args.screenshots_dir),
+        select_family=args.select_family, select_model=args.select_model,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
