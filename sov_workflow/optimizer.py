@@ -45,11 +45,8 @@ def _run_cmd(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int, str]:
 
 
 def _parse_metric_and_profile(output: str) -> tuple[float | None, str]:
-    matches = _METRIC_RE.findall(output)
-    metric = float(matches[-1]) if matches else None
-    prof_idx = output.find("PROFILE:")
-    profile = output[prof_idx + len("PROFILE:") :].strip()[:2400] if prof_idx >= 0 else ""
-    return metric, profile
+    matches, prof_idx = _METRIC_RE.findall(output), output.find("PROFILE:")
+    return (float(matches[-1]) if matches else None), (output[prof_idx + len("PROFILE:") :].strip()[:2400] if prof_idx >= 0 else "")
 
 
 def evaluate_candidate(
@@ -62,15 +59,12 @@ def evaluate_candidate(
     cmd_timeout_s: float = 120.0,
 ) -> dict[str, Any]:
     """Run immutable correctness tests, then warmup + N benchmark trials returning median metric."""
-    t_rc, t_out = _run_cmd(test_cmd, workdir, cmd_timeout_s)
-    if t_rc != 0:
-        return {"ok": False, "stage": "test", "error": t_out[-1200:], "metric": None, "profile": ""}
-    for _ in range(max(0, warmup)):
-        w_rc, w_out = _run_cmd(bench_cmd, workdir, cmd_timeout_s)
-        if w_rc != 0:
-            return {"ok": False, "stage": "warmup", "error": w_out[-1200:], "metric": None, "profile": ""}
-    samples: list[float] = []
-    profile = ""
+    for stage, cmd, runs in (("test", test_cmd, 1), ("warmup", bench_cmd, max(0, warmup))):
+        for _ in range(runs):
+            rc, out = _run_cmd(cmd, workdir, cmd_timeout_s)
+            if rc != 0:
+                return {"ok": False, "stage": stage, "error": out[-1200:], "metric": None, "profile": ""}
+    samples, profile = [], ""
     for _ in range(max(1, trials)):
         b_rc, b_out = _run_cmd(bench_cmd, workdir, cmd_timeout_s)
         if b_rc != 0:
@@ -79,8 +73,7 @@ def evaluate_candidate(
         if val is None:
             return {"ok": False, "stage": "bench_parse", "error": f"missing_METRIC_line:{b_out[-400:]}", "metric": None, "profile": ""}
         samples.append(val)
-        if prof:
-            profile = prof
+        profile = prof or profile
     return {"ok": True, "stage": "done", "metric": float(statistics.median(samples)), "samples": samples, "profile": profile}
 
 
@@ -88,15 +81,11 @@ def _is_improvement(candidate: float, best: float, *, direction: str, min_gain_p
     if best == 0.0:
         return candidate < best if direction == "lower" else candidate > best
     factor = max(0.0, min_gain_pct) / 100.0
-    if direction == "lower":
-        return candidate <= best * (1.0 - factor)
-    return candidate >= best * (1.0 + factor)
+    return (candidate <= best * (1.0 - factor)) if direction == "lower" else (candidate >= best * (1.0 + factor))
 
 
 def _gain_factor(baseline: float, current: float, *, direction: str) -> float:
-    if direction == "lower":
-        return round(baseline / current, 3) if current > 0 else 0.0
-    return round(current / baseline, 3) if baseline > 0 else 0.0
+    return (round(baseline / current, 3) if current > 0 else 0.0) if direction == "lower" else (round(current / baseline, 3) if baseline > 0 else 0.0)
 
 
 def build_opt_prompt(

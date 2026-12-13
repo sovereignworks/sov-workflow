@@ -38,8 +38,7 @@ def configure_council_handlers(
 ) -> None:
     """Register process-local model call & synthesis handlers (keeps tokens out of PG17 state)."""
     global _member_runner, _synthesizer
-    _member_runner = member_fn
-    _synthesizer = synthesizer_fn
+    _member_runner, _synthesizer = member_fn, synthesizer_fn
 
 
 @DBOS.step()

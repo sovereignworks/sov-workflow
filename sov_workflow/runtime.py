@@ -1,9 +1,12 @@
 """DBOS Transact runtime helpers, DSN/schema validation, partitioned queues, and signal wrappers."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import os
 import re
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -56,10 +59,12 @@ def apply_execution_binding(args: Any) -> str | None:
     if not args.execution_binding:
         return bound_sprint_id
     binding = load_execution_binding(Path(args.execution_binding), expected_program=args.program)
-    if binding.get("oracle_contract_path"):
-        args.oracle_contract = str(binding["oracle_contract_path"])
-    if binding.get("execution_mode"):
-        args.execution_mode = str(binding["execution_mode"])
+    for val, attr in (
+        (binding.get("oracle_contract_path"), "oracle_contract"),
+        (binding.get("execution_mode"), "execution_mode"),
+    ):
+        if val:
+            setattr(args, attr, str(val))
     if binding.get("stop_before_merge"):
         args.stop_before_merge = True
     return str(binding["sprint_id"])
@@ -70,14 +75,231 @@ def new_sprint_telemetry(execution_mode: str = "autonomous_sprint") -> dict[str,
         "execution_mode": execution_mode, "started_at": utc_now_iso(),
         "autonomous_completions": 0, "auto_recovered_failures": 0, "escalations_paused": 0,
         "neon_interventions": 0, "human_interventions": 0,
+        "outcomes": {"reviewed": 0, "integrated": 0, "acceptance_verified": 0},
         "phase_timings_s": {"coding": 0.0, "ci_wait": 0.0, "review": 0.0, "ship": 0.0, "oracle": 0.0},
         "model_calls": {"author": 0, "review": 0, "oracle": 0},
         "usage": [], "stage_timestamps": {},
     }
 
 
+def bump_phase(tel: dict[str, Any], phase: str, t0: float, now: float) -> None:
+    tel["phase_timings_s"][phase] = round(float(tel["phase_timings_s"][phase]) + (now - t0), 4)
+    tel["stage_timestamps"][f"{phase}_done_at"] = utc_now_iso()
+
+
+def review_feedback(rev: dict[str, Any]) -> str:
+    lines: list[str] = []
+    for seat in rev.get("seats") or []:
+        if seat.get("verdict") != "APPROVE":
+            lines.append(str(seat.get("summary") or ""))
+            lines.extend(str(f) for f in (seat.get("grounded_findings") or seat.get("findings") or []))
+    return "\n".join(line for line in lines if line)[:1500] or str(rev.get("reason") or "changes_requested")
+
+
+def consume_repair_budget_in_agile(
+    agile: Any, story_id: str, kind: str, detail: str, *, max_attempts: int = 1,
+) -> dict[str, Any]:
+    """Durably enforce a max-attempts repair budget per (story_id, kind) persisted in Agile evidence."""
+    hist = agile.rpc("story_history", story_id=story_id) or {}
+    used = sum(
+        1 for ev in (hist.get("evidence") or [])
+        if isinstance(ev, dict) and ev.get("kind") == "repair_budget" and str(ev.get("summary") or "").startswith(f"{kind}:")
+    )
+    if used >= max_attempts:
+        return {"allowed": False, "kind": kind, "used": used, "max_attempts": max_attempts}
+    attempt = used + 1
+    agile.rpc(
+        "record_evidence", story_id=story_id, kind="repair_budget", passed=True,
+        summary=f"{kind}:attempt={attempt}:{detail}"[:300],
+    )
+    return {"allowed": True, "kind": kind, "attempt": attempt, "used": attempt, "max_attempts": max_attempts}
+
+
+def _match_sprint_story(ev: dict[str, Any], sprint_id: str, story_ids: set[str]) -> str:
+    sid = str(ev.get("story_id") or "").strip()
+    ev_sprint = str(ev.get("sprint_id") or "").strip()
+    return sid if sid in story_ids and (not ev_sprint or ev_sprint == sprint_id) else ""
+
+
+def _build_story_episodes(
+    sprint_id: str, sid: str, pauses: list[dict[str, Any]], repairs: list[dict[str, Any]],
+    deliveries: list[dict[str, Any]], resumes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    timeline = sorted(
+        [(str(r.get("ts") or ""), 0, i, "repair_pr", r) for i, r in enumerate(repairs)]
+        + [(str(r.get("ts") or ""), 1, i, "resume", r) for i, r in enumerate(resumes)],
+        key=lambda item: (item[0], item[1], item[2]),
+    )
+    episodes: list[dict[str, Any]] = []
+    for _, _, _, kind, ev in timeline:
+        prev = episodes[-1] if episodes else None
+        if kind == "resume" and prev is not None and prev["kind"] == "external_repair_pr":
+            prev["kind"] = "repair_and_resume"
+            prev["resumes"].append(ev)
+            continue
+        episodes.append({
+            "sprint_id": sprint_id, "story_id": sid,
+            "kind": "external_repair_pr" if kind == "repair_pr" else "manual_resume",
+            "pauses": list(pauses), "repair_prs": [ev] if kind == "repair_pr" else [],
+            "deliveries": list(deliveries), "resumes": [ev] if kind == "resume" else [],
+        })
+    return episodes
+
+
+def _count_story_outcomes(stories: list[dict[str, Any]], by_sid: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, int]:
+    reviewed = integrated = verified = 0
+    for s in stories:
+        status, stopped = s.get("status"), bool(s.get("stopped_before_merge"))
+        reviewed += int(bool(s.get("reviewed")) or status in ("in_review", "verified", "done"))
+        if not stopped:
+            has_del = bool(by_sid.get(str(s.get("id") or ""), {}).get("deliveries"))
+            integrated += int(bool(s.get("merged")) or has_del or status in ("verified", "done"))
+            verified += int(status in ("verified", "done"))
+    return {"reviewed": reviewed, "integrated": integrated, "acceptance_verified": verified}
+
+
+def compute_sprint_autonomy_report(
+    *,
+    sprint_id: str,
+    stories: list[dict[str, Any]],
+    pauses: list[dict[str, Any]] = (),
+    repair_prs: list[dict[str, Any]] = (),
+    deliveries: list[dict[str, Any]] = (),
+    resumes: list[dict[str, Any]] = (),
+    external_prs: list[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Link pause/repair_pr/delivery/resume by (sprint_id, story_id) into assisted episodes without false positives."""
+    story_ids = {str(s["id"]) for s in stories if s.get("id")}
+    by_sid = {sid: {"pauses": [], "repairs": [], "deliveries": [], "resumes": []} for sid in story_ids}
+    unknown: list[dict[str, Any]] = []
+    for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", resumes)):
+        for ev in items:
+            if sid := _match_sprint_story(ev, sprint_id, story_ids):
+                by_sid[sid][bucket].append(dict(ev))
+            elif bucket == "repairs":
+                unknown.append({**ev, "attribution": "unknown"})
+    episodes = [
+        ep for sid in sorted(story_ids)
+        for ep in _build_story_episodes(sprint_id, sid, by_sid[sid]["pauses"], by_sid[sid]["repairs"], by_sid[sid]["deliveries"], by_sid[sid]["resumes"])
+    ]
+    return {
+        "sprint_id": sprint_id, "outcomes": _count_story_outcomes(stories, by_sid),
+        "assisted_episodes": episodes, "assisted_episode_count": len(episodes),
+        "assisted_story_ids": sorted({ep["story_id"] for ep in episodes}),
+        "is_assisted_sprint": bool(episodes),
+        "unknown_external_prs": unknown, "unknown_external_pr_count": len(unknown),
+    }
+
+
+def program_dbos_identity(program_code: str, schema: str | None = None, queue_prefix: str = "qa_sprints") -> tuple[str, str, str, str]:
+    """Derive injective isolated per-program (schema, service_name, queue_name, app_version) for DBOS."""
+    raw = str(program_code or "").strip()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", raw):
+        raise ValueError(f"invalid_program_code:{program_code!r}")
+    slug, target = raw.lower(), str(schema or "").strip()
+    return (
+        validate_schema_name(f"wf_qa_{slug}" if (not target or target == "wf_qa") else target),
+        f"sov-qa-loop-{slug}", f"{queue_prefix}_{slug}", f"sov-qa-{slug}-v1",
+    )
+
+
+def refresh_github_clients(ctx: Any) -> None:
+    """Reload rotated GitHub App installation tokens from disk before GitHub API calls."""
+    if ctx.token_loader is None or ctx.gh_client_factory is None:
+        return
+    for path_attr, client_attr in (("builder_github_token_file", "gh_builder"), ("reviewer_github_token_file", "gh_reviewer")):
+        if (tok_file := getattr(ctx, path_attr)) is not None:
+            fresh = ctx.token_loader(tok_file)
+            if fresh != getattr(getattr(ctx, client_attr), "token", None):
+                setattr(ctx, client_attr, ctx.gh_client_factory(fresh))
+
+
+def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    import importlib
+    import shlex
+
+    qa_author, qa_http, qa_loop, qa_oracle, qa_policy, qa_qgate, qa_review, qa_ship = (
+        importlib.import_module(f"sov_qa.{m}")
+        for m in ("author", "http_util", "loop", "oracle", "policy", "quality_gate", "review", "ship")
+    )
+    enrolled = qa_policy.load_enrolled_repos(Path(args.enrolled_repos))
+    owner, short = qa_policy.assert_external_product_repo(args.repo, enrolled)
+    author_tok = qa_http.load_token_file(args.agent_token_file)
+    rev_tok = qa_http.load_token_file(args.reviewer_agent_token_file) if args.reviewer_agent_token_file else None
+    if rev_tok is not None and rev_tok == author_tok:
+        raise ValueError("reviewer_agent_token_must_differ_from_author")
+    agent = qa_http.AgentClient(author_tok, base_url=args.agent_url)
+    agile = qa_http.AgileClient(qa_http.load_token_file(args.agile_token_file), base_url=args.agile_url)
+    if args.oracle_contract:
+        qa_policy.load_validated_contract(Path(args.oracle_contract))
+    return {
+        "repo_slug": args.repo, "owner": owner, "short": short, "mirror_dir": Path(args.mirror_dir),
+        "push_url": args.push_url, "enrolled": enrolled, "agent": agent,
+        "reviewer_agent": qa_http.AgentClient(rev_tok, base_url=args.agent_url) if rev_tok is not None else agent,
+        "agile": agile,
+        "agile_reviewer": qa_http.AgileClient(qa_http.load_token_file(args.reviewer_agile_token_file), base_url=args.agile_url) if args.reviewer_agile_token_file else agile,
+        "gh_builder": qa_http.GitHubClient(qa_http.load_token_file(args.builder_github_token_file)),
+        "gh_reviewer": qa_http.GitHubClient(qa_http.load_token_file(args.reviewer_github_token_file)),
+        "review_app_id": args.review_app_id,
+        "mirror_sync_cmd": shlex.split(args.mirror_sync_cmd) if args.mirror_sync_cmd else None,
+        "ci_check": args.ci_check, "uat_url": args.uat_url,
+        "uat_auth": qa_oracle.load_uat_auth(args.uat_auth_file) if args.uat_auth_file else None,
+        "oracle_contract_path": Path(args.oracle_contract) if args.oracle_contract else None,
+        "plan_out": Path(args.plan_out) if args.plan_out else None,
+        "ledger_path": Path(args.ledger_file) if args.ledger_file else None,
+        "provenance_dir": Path(args.provenance_dir) if args.provenance_dir else None,
+        "select": {"model": args.select_model} if args.select_model else None,
+        "max_story_attempts": args.max_story_attempts, "require_bwrap": not args.no_bwrap,
+        "author_fn": qa_author.author_story, "review_fn": qa_review.review_pr, "ship_fn": qa_ship.ship_pr,
+        "oracle_fn": qa_oracle.run_oracle, "verify_checks_fn": qa_ship.verify_required_checks,
+        "prior_delivery_fn": qa_loop.already_delivered, "recover_pr_fn": qa_loop.recover_story_pr,
+        "select_sprint_fn": qa_loop.select_active_sprint, "rebase_fn": qa_ship.try_clean_rebase,
+        "classify_oracle_fn": qa_qgate.classify_oracle_failure,
+        "github_actions_app_id": int(qa_ship.GITHUB_ACTIONS_APP_ID), "review_check_name": str(qa_review.REVIEW_CHECK_NAME),
+        "builder_github_token_file": Path(args.builder_github_token_file),
+        "reviewer_github_token_file": Path(args.reviewer_github_token_file),
+        "token_loader": qa_http.load_token_file, "gh_client_factory": qa_http.GitHubClient,
+        "program_code": str(args.program), "execution_mode": validate_execution_mode(args.execution_mode),
+        "stop_before_merge": bool(args.stop_before_merge),
+    }
+
+
+def parse_qa_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="sov-workflow-qa")
+    for req_opt in ("--dbos-dsn-file", "--program", "--repo", "--mirror-dir", "--push-url", "--agent-token-file", "--agile-token-file", "--builder-github-token-file", "--reviewer-github-token-file"):
+        parser.add_argument(req_opt, required=True)
+    for opt in ("--reviewer-agent-token-file", "--reviewer-agile-token-file", "--mirror-sync-cmd", "--uat-url", "--uat-auth-file", "--oracle-contract", "--execution-binding", "--sprint-id", "--plan-out", "--ledger-file", "--provenance-dir", "--select-model"):
+        parser.add_argument(opt)
+    for flag, kw in (
+        ("--dbos-schema", {"default": "wf_qa"}), ("--enrolled-repos", {"default": "/etc/sovworks/enrolled-repos.json"}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agile-url", {"default": "http://127.0.0.1:18780"}),
+        ("--review-app-id", {"type": int, "required": True}), ("--ci-check", {"default": "test"}),
+        ("--max-story-attempts", {"type": int, "default": 2}), ("--no-bwrap", {"action": "store_true"}),
+        ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
+        ("--stop-before-merge", {"action": "store_true"}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
+    return parser.parse_args(argv)
+
+
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tp = Path(tmp)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tp, path)
+    except BaseException:
+        tp.unlink(missing_ok=True)
+        raise
 
 
 def load_prior_brief_from_agile(agile: Any, story_ids: list[str]) -> str:

@@ -45,53 +45,40 @@ def _fmt_epoch_ms(ms: int | None) -> str:
         return "-"
 
 
+_STATUS_TONES = {
+    "SUCCESS": "ok", "PENDING": "warn", "ENQUEUED": "warn", "DELAYED": "warn",
+    "ERROR": "bad", "CANCELLED": "bad", "MAX_RECOVERY_ATTEMPTS_EXCEEDED": "bad",
+}
+_TONE_BUCKETS = {"ok": "succeeded", "warn": "active", "bad": "failed"}
+
+
 def _status_tone(status: str) -> str:
-    st = status.upper()
-    if st == "SUCCESS":
-        return "ok"
-    if st in ("PENDING", "ENQUEUED", "DELAYED"):
-        return "warn"
-    if st in ("ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED"):
-        return "bad"
-    return ""
+    return _STATUS_TONES.get(status.upper(), "")
 
 
 def _status_to_dict(schema: str, wf: Any) -> dict[str, Any]:
-    created_ms = getattr(wf, "created_at", None)
-    updated_ms = getattr(wf, "updated_at", None)
-    completed_ms = getattr(wf, "completed_at", None)
+    created_ms, updated_ms, completed_ms = getattr(wf, "created_at", None), getattr(wf, "updated_at", None), getattr(wf, "completed_at", None)
     dur_ms = (completed_ms - created_ms) if (created_ms is not None and completed_ms is not None) else None
     err_obj = getattr(wf, "error", None)
     return {
-        "schema": schema,
-        "workflow_id": str(getattr(wf, "workflow_id", "")),
-        "name": str(getattr(wf, "name", "")),
-        "status": str(getattr(wf, "status", "UNKNOWN")),
-        "queue_name": getattr(wf, "queue_name", None) or "",
-        "partition_key": getattr(wf, "queue_partition_key", None) or "",
-        "app_version": getattr(wf, "app_version", None) or "",
-        "recovery_attempts": int(getattr(wf, "recovery_attempts", 0) or 0),
-        "created_at_ms": created_ms or 0,
-        "created_at": _fmt_epoch_ms(created_ms),
-        "updated_at": _fmt_epoch_ms(updated_ms),
-        "completed_at": _fmt_epoch_ms(completed_ms),
-        "duration_ms": dur_ms,
-        "error": scrub_dsn(str(err_obj))[:400] if err_obj else "",
+        "schema": schema, "workflow_id": str(getattr(wf, "workflow_id", "")),
+        "name": str(getattr(wf, "name", "")), "status": str(getattr(wf, "status", "UNKNOWN")),
+        "queue_name": getattr(wf, "queue_name", None) or "", "partition_key": getattr(wf, "queue_partition_key", None) or "",
+        "app_version": getattr(wf, "app_version", None) or "", "recovery_attempts": int(getattr(wf, "recovery_attempts", 0) or 0),
+        "created_at_ms": created_ms or 0, "created_at": _fmt_epoch_ms(created_ms),
+        "updated_at": _fmt_epoch_ms(updated_ms), "completed_at": _fmt_epoch_ms(completed_ms),
+        "duration_ms": dur_ms, "error": scrub_dsn(str(err_obj))[:400] if err_obj else "",
     }
 
 
 def _step_to_dict(step: Any) -> dict[str, Any]:
-    started = step.get("started_at_epoch_ms") if isinstance(step, dict) else getattr(step, "started_at_epoch_ms", None)
-    completed = step.get("completed_at_epoch_ms") if isinstance(step, dict) else getattr(step, "completed_at_epoch_ms", None)
-    dur_ms = (completed - started) if (started is not None and completed is not None) else None
-    err_obj = step.get("error") if isinstance(step, dict) else getattr(step, "error", None)
+    get = step.get if isinstance(step, dict) else lambda k, d=None: getattr(step, k, d)
+    started, completed, err_obj = get("started_at_epoch_ms"), get("completed_at_epoch_ms"), get("error")
     return {
-        "function_id": step.get("function_id") if isinstance(step, dict) else getattr(step, "function_id", 0),
-        "function_name": str(step.get("function_name") if isinstance(step, dict) else getattr(step, "function_name", "")),
-        "started_at": _fmt_epoch_ms(started),
-        "completed_at": _fmt_epoch_ms(completed),
-        "duration_ms": dur_ms,
-        "child_workflow_id": str((step.get("child_workflow_id") if isinstance(step, dict) else getattr(step, "child_workflow_id", "")) or ""),
+        "function_id": get("function_id", 0), "function_name": str(get("function_name", "")),
+        "started_at": _fmt_epoch_ms(started), "completed_at": _fmt_epoch_ms(completed),
+        "duration_ms": (completed - started) if (started is not None and completed is not None) else None,
+        "child_workflow_id": str(get("child_workflow_id") or ""),
         "status": "ERROR" if err_obj else "SUCCESS",
         "error": scrub_dsn(str(err_obj))[:400] if err_obj else "",
     }
@@ -145,9 +132,7 @@ class WorkflowInspector:
     def list_all_workflows(self, *, limit_per_schema: int = 25, schema_filter: str = "") -> dict[str, Any]:
         active = self._discover_schemas()
         target_schemas = (validate_schema_name(schema_filter),) if schema_filter else active
-        schema_info: list[dict[str, Any]] = []
-        rows: list[dict[str, Any]] = []
-        counts: dict[str, int] = {"total": 0, "active": 0, "succeeded": 0, "failed": 0}
+        schema_info, rows, counts = [], [], {"total": 0, "active": 0, "succeeded": 0, "failed": 0}
         for s in target_schemas:
             if s not in active:
                 continue
@@ -158,13 +143,8 @@ class WorkflowInspector:
                     rec = _status_to_dict(s, wf)
                     rows.append(rec)
                     counts["total"] += 1
-                    st = rec["status"].upper()
-                    if st == "SUCCESS":
-                        counts["succeeded"] += 1
-                    elif st in ("PENDING", "ENQUEUED", "DELAYED"):
-                        counts["active"] += 1
-                    elif st in ("ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED"):
-                        counts["failed"] += 1
+                    if bucket := _TONE_BUCKETS.get(_status_tone(rec["status"])):
+                        counts[bucket] += 1
             except Exception as exc:  # noqa: BLE001
                 schema_info.append({"schema": s, "initialized": False, "count": 0, "error": scrub_dsn(str(exc))[:160]})
         rows.sort(key=lambda r: int(r.get("created_at_ms") or 0), reverse=True)
@@ -188,9 +168,7 @@ class WorkflowInspector:
 
     def render_detail_html(self, schema: str, workflow_id: str, *, gallery_base_url: str = "") -> str | None:
         detail = self.get_workflow_detail(schema, workflow_id)
-        if detail is None:
-            return None
-        return render_workflow_detail_html(detail, gallery_base_url=gallery_base_url)
+        return None if detail is None else render_workflow_detail_html(detail, gallery_base_url=gallery_base_url)
 
     def close(self) -> None:
         for cli in self._clients.values():

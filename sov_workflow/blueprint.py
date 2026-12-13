@@ -9,7 +9,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from datetime import UTC, datetime
@@ -17,7 +16,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from .runtime import scrub_dsn
+from .runtime import atomic_write_text, scrub_dsn
 
 _FORBIDDEN_HTML_RE = re.compile(
     r"(<script\b|</script>|javascript:|vbscript:|\bon[a-z]+\s*=|<iframe\b|<object\b|<embed\b|https?://)",
@@ -62,17 +61,10 @@ def _now_utc() -> str:
 
 def _extract_json_block(text: str) -> dict[str, Any]:
     raw = text.strip()
-    m = re.search(r"<blueprint_json>\s*(\{.*\})\s*</blueprint_json>", raw, re.DOTALL)
-    if m:
+    if m := (re.search(r"<blueprint_json>\s*(\{.*\})\s*</blueprint_json>", raw, re.DOTALL) or re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)):
         raw = m.group(1).strip()
-    else:
-        fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
-        if fence:
-            raw = fence.group(1).strip()
-        else:
-            start, end = raw.find("{"), raw.rfind("}")
-            if start != -1 and end > start:
-                raw = raw[start : end + 1]
+    elif (start := raw.find("{")) != -1 and (end := raw.rfind("}")) > start:
+        raw = raw[start : end + 1]
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):
         raise ValueError("blueprint_payload_must_be_json_object")
@@ -132,30 +124,20 @@ def _check_safe_html(fragment: object, label: str, errors: list[str]) -> str:
 
 def compute_epic_coverage(screens: list[dict[str, Any]], expected_epics: list[str]) -> dict[str, Any]:
     """Deterministically verify which backlog epics are mapped to at least one Blueprint screen."""
-    screen_epics: set[str] = set()
-    by_epic: dict[str, list[str]] = {}
+    screen_epics, by_epic = set(), {}
     for scr in screens:
         sname = str(scr.get("name") or scr.get("id") or "")
         for raw_code in scr.get("story_codes") or []:
-            code = str(raw_code).strip().upper()
-            m = _EPIC_CODE_RE.match(code)
-            if m:
+            if m := _EPIC_CODE_RE.match(str(raw_code).strip().upper()):
                 epic = m.group(1)
                 screen_epics.add(epic)
-                by_epic.setdefault(epic, [])
-                if sname and sname not in by_epic[epic]:
-                    by_epic[epic].append(sname)
+                names = by_epic.setdefault(epic, [])
+                if sname and sname not in names:
+                    names.append(sname)
     norm_expected = sorted({e.strip().upper() for e in expected_epics if _EPIC_CODE_RE.match(e.strip().upper())})
-    covered = [e for e in norm_expected if e in screen_epics]
-    missing = [e for e in norm_expected if e not in screen_epics]
+    covered, missing = [e for e in norm_expected if e in screen_epics], [e for e in norm_expected if e not in screen_epics]
     pct = 100 if not norm_expected else int(round(100.0 * len(covered) / len(norm_expected)))
-    return {
-        "expected_epics": norm_expected,
-        "covered_epics": covered,
-        "missing_epics": missing,
-        "coverage_pct": pct,
-        "by_epic": by_epic,
-    }
+    return {"expected_epics": norm_expected, "covered_epics": covered, "missing_epics": missing, "coverage_pct": pct, "by_epic": by_epic}
 
 
 def validate_blueprint_payload(payload: dict[str, Any], *, expected_epics: list[str] | None = None) -> tuple[bool, list[str], dict[str, Any]]:
@@ -232,28 +214,16 @@ def _sandbox_srcdoc(fragment: str) -> str:
 
 def render_blueprint_html(record: dict[str, Any]) -> str:
     """Deterministically compile a validated Whole-App Blueprint record into an interactive HTML5 bundle."""
-    bp = record["blueprint"]
-    program = str(record.get("program") or "")
-    version = int(record.get("version") or 1)
-    model = str(record.get("model") or "top-model")
-    cov = record.get("coverage") or {}
-    screens = bp.get("screens") or []
-    ds = bp.get("design_system") or {}
-    shell = bp.get("shell") or {}
-    invariants = bp.get("ui_invariants") or []
-    history = record.get("history") or []
+    bp, cov, history = record["blueprint"], record.get("coverage") or {}, record.get("history") or []
+    program, version, model = str(record.get("program") or ""), int(record.get("version") or 1), str(record.get("model") or "top-model")
+    screens, ds, shell, invariants = bp.get("screens") or [], bp.get("design_system") or {}, bp.get("shell") or {}, bp.get("ui_invariants") or []
 
-    tab_btns: list[str] = []
-    screen_panels: list[str] = []
+    tab_btns, screen_panels = [], []
     for idx, scr in enumerate(screens):
-        sid = _esc(scr.get("id"), f"s{idx + 1}")
-        act = " active" if idx == 0 else ""
-        mvp_tag = f" · {scr['mvp']}" if scr.get("mvp") else ""
+        sid, act, mvp_tag = _esc(scr.get("id"), f"s{idx + 1}"), (" active" if idx == 0 else ""), (f" · {scr['mvp']}" if scr.get("mvp") else "")
         tab_btns.append(f'<button class="tab-btn{act}" data-screen="{sid}">{_esc(scr.get("name"))}{_esc(mvp_tag)}</button>')
         codes_html = " ".join(f'<span class="pill">{_esc(c)}</span>' for c in (scr.get("story_codes") or []))
-        route = _esc(scr.get("route"), "/")
-        d_doc = _sandbox_srcdoc(str(scr.get("desktop_html") or ""))
-        m_doc = _sandbox_srcdoc(str(scr.get("mobile_html") or ""))
+        route, d_doc, m_doc = _esc(scr.get("route"), "/"), _sandbox_srcdoc(str(scr.get("desktop_html") or "")), _sandbox_srcdoc(str(scr.get("mobile_html") or ""))
         screen_panels.append(
             f'<div class="screen-panel{act}" data-screen="{sid}">'
             f'<div class="meta" style="margin:0 0 12px"><span class="pill ok">{_esc(scr.get("mvp"), "Whole App")}</span>{codes_html}</div>'
@@ -389,36 +359,18 @@ def _agent_call_and_wait(agent_url: str, token: str, payload: dict[str, Any], *,
     return dict(run)
 
 
-def _atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tp = Path(tmp)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tp, path)
-    except BaseException:
-        tp.unlink(missing_ok=True)
-        raise
+_atomic_write_text = atomic_write_text
 
 
 def _collect_expected_epics(backlog: list[dict[str, Any]], program_code: str) -> tuple[list[str], list[dict[str, Any]]]:
-    prefix = f"{program_code.upper()}-"
-    epics: set[str] = set()
-    compact: list[dict[str, Any]] = []
+    prefix, epics, compact = f"{program_code.upper()}-", set(), []
     for st in backlog:
         if not isinstance(st, dict):
             continue
         title = str(st.get("title") or "")
-        m = _STORY_CODE_RE.search(title)
-        code = m.group(1).upper() if m else ""
-        if code.startswith(prefix):
-            em = _EPIC_CODE_RE.match(code)
-            if em:
-                epics.add(em.group(1))
+        code = m.group(1).upper() if (m := _STORY_CODE_RE.search(title)) else ""
+        if code.startswith(prefix) and (em := _EPIC_CODE_RE.match(code)):
+            epics.add(em.group(1))
         compact.append({"code": code or str(st.get("id") or "")[:8], "status": st.get("status"), "title": title[:140]})
     return sorted(epics, key=lambda c: (c.split("-")[0], int(c.split("-")[1]))), compact
 
@@ -486,14 +438,10 @@ def generate_whole_app_blueprint(
     if prev_source.is_file():
         try:
             loaded = json.loads(prev_source.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("blueprint"), dict):
-                prev_record = loaded
+            prev_record = loaded if (isinstance(loaded, dict) and isinstance(loaded.get("blueprint"), dict)) else None
         except ValueError:
             prev_record = None
-
-    repair_errors: list[str] | None = None
-    validated_bp: dict[str, Any] | None = None
-    coverage, last_run = {}, {}
+    repair_errors, validated_bp, coverage, last_run = None, None, {}, {}
 
     for _attempt in range(2):
         prompt = _build_blueprint_prompt(

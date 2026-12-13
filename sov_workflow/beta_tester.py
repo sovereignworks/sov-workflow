@@ -14,14 +14,13 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .runtime import scrub_dsn
+from .runtime import atomic_write_text, scrub_dsn
 
 _VALID_VERDICTS = frozenset({"SHIP_IT", "POLISH_NEEDED", "BLOCK_RELEASE"})
 _ALLOWED_ACTIONS = frozenset({
@@ -77,20 +76,7 @@ def _now_utc() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tp = Path(tmp)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tp, path)
-    except BaseException:
-        tp.unlink(missing_ok=True)
-        raise
+_atomic_write_text = atomic_write_text
 
 
 def validate_persona_spec(spec: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -143,10 +129,9 @@ def validate_beta_critique(payload: Any) -> tuple[bool, list[str]]:
     score = payload.get("persona_score_10")
     if isinstance(score, bool) or not isinstance(score, (int, float)) or not (0 <= float(score) <= 10):
         errors.append("persona_score_10 must be a number between 0 and 10")
-    if not isinstance(payload.get("persona_summary"), str) or len(payload["persona_summary"].strip()) < 15:
-        errors.append("persona_summary must be a non-empty string (>=15 chars)")
-    if not isinstance(payload.get("stage8_feedback"), str) or len(payload["stage8_feedback"].strip()) < 15:
-        errors.append("stage8_feedback must be a non-empty string (>=15 chars)")
+    for key in ("persona_summary", "stage8_feedback"):
+        if not isinstance(payload.get(key), str) or len(payload[key].strip()) < 15:
+            errors.append(f"{key} must be a non-empty string (>=15 chars)")
     for key in ("wins", "bugs", "ux_friction"):
         if not isinstance(payload.get(key), list):
             errors.append(f"{key} must be a list")

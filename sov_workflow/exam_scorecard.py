@@ -54,33 +54,21 @@ def _parse_location(item: dict[str, Any]) -> tuple[str, str, int]:
 
 
 def verify_grounding(findings: list[dict[str, Any]], repos_root: Path) -> list[dict[str, Any]]:
-    root = repos_root.resolve()
-    out: list[dict[str, Any]] = []
+    root, out = repos_root.resolve(), []
     for raw in findings:
         if not isinstance(raw, dict):
             continue
-        item = dict(raw)
-        repo, fpath, line_no = _parse_location(item)
-        item["repo"] = repo
-        item["file"] = fpath
-        item["line"] = line_no
-        item["severity"] = str(item.get("severity") or "P2").upper()
+        repo, fpath, line_no = _parse_location(raw)
+        item = {**raw, "repo": repo, "file": fpath, "line": line_no, "severity": str(raw.get("severity") or "P2").upper()}
         repo_dir = (root / repo).resolve() if repo else None
         if not repo or not fpath or line_no < 1 or repo_dir is None or not repo_dir.is_dir():
             item.update(grounded=False, grounded_snippet="", grounding_error="invalid_repo_or_line")
-            out.append(item)
-            continue
-        target = (repo_dir / fpath).resolve()
-        if not target.is_relative_to(repo_dir) or not target.is_file():
+        elif not (target := (repo_dir / fpath).resolve()).is_relative_to(repo_dir) or not target.is_file():
             item.update(grounded=False, grounded_snippet="", grounding_error="file_not_found")
-            out.append(item)
-            continue
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-        if line_no > len(lines):
+        elif line_no > len(lines := target.read_text(encoding="utf-8", errors="replace").splitlines()):
             item.update(grounded=False, grounded_snippet="", grounding_error=f"line_out_of_range:{len(lines)}")
-            out.append(item)
-            continue
-        item.update(grounded=True, grounded_snippet=lines[line_no - 1].strip()[:200], grounding_error="")
+        else:
+            item.update(grounded=True, grounded_snippet=lines[line_no - 1].strip()[:200], grounding_error="")
         out.append(item)
     return out
 
@@ -122,20 +110,11 @@ def _run_single_poc(script_code: str, manifest_json: str, timeout_s: float) -> d
                 "stdout_tail": "",
                 "stderr_tail": f"poc_timeout_after_{timeout_s}s",
             }
-        elapsed = round(time.monotonic() - t0, 3)
-        evidence = ""
-        for line in stdout.splitlines():
-            if "POC_CONFIRMED:" in line:
-                evidence = line.split("POC_CONFIRMED:", 1)[1].strip()[:300]
-                break
-        confirmed = proc.returncode == 0 and bool(evidence)
+        evidence = next((ln.split("POC_CONFIRMED:", 1)[1].strip()[:300] for ln in stdout.splitlines() if "POC_CONFIRMED:" in ln), "")
         return {
-            "confirmed": confirmed,
-            "returncode": proc.returncode,
-            "elapsed_s": elapsed,
-            "evidence": evidence,
-            "stdout_tail": stdout[-1200:],
-            "stderr_tail": stderr[-800:],
+            "confirmed": proc.returncode == 0 and bool(evidence),
+            "returncode": proc.returncode, "elapsed_s": round(time.monotonic() - t0, 3),
+            "evidence": evidence, "stdout_tail": stdout[-1200:], "stderr_tail": stderr[-800:],
         }
 
 
@@ -174,20 +153,15 @@ def build_exam_report(
 ) -> dict[str, Any]:
     errors = list(stage_errors or [])
     status = "ok" if not errors else "failed"
-    confirmed_live = [p for p in verified_pocs if p.get("confirmed")]
-    unreproduced_pocs = [p for p in verified_pocs if not p.get("confirmed")]
+    confirmed_live, unreproduced_pocs = [p for p in verified_pocs if p.get("confirmed")], [p for p in verified_pocs if not p.get("confirmed")]
     confirmed_ids = {str(p.get("finding_id") or "") for p in confirmed_live if p.get("finding_id")}
     verified_static = [f for f in grounded_findings if f.get("grounded") and str(f.get("id") or "") not in confirmed_ids]
     ungrounded = [f for f in grounded_findings if not f.get("grounded")]
-
     by_sev = {"P0": 0, "P1": 0, "P2": 0}
     for bug in confirmed_live:
         sev = str(bug.get("severity") or "P2").upper()
         by_sev[sev] = by_sev.get(sev, 0) + 1
-
-    total_static = len(grounded_findings)
-    grounded_n = sum(1 for f in grounded_findings if f.get("grounded"))
-    total_pocs = len(verified_pocs)
+    total_static, grounded_n, total_pocs = len(grounded_findings), sum(1 for f in grounded_findings if f.get("grounded")), len(verified_pocs)
     scorecard = {
         "status": status,
         "errors": errors,
