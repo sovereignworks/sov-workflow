@@ -125,6 +125,7 @@ ctx = qa_runner.QARuntimeContext(
     ci_timeout_s=1.0, max_story_attempts=2, require_bwrap=False,
     author_fn=author_fn, review_fn=review_fn, ship_fn=ship_fn, oracle_fn=oracle_fn,
     verify_checks_fn=verify_checks, prior_delivery_fn=lambda *_a, **_kw: None, recover_pr_fn=lambda *_a, **_kw: None,
+    program_code="GRAD",
 )
 qa_runner.set_qa_runtime(ctx)
 DBOS.destroy(destroy_registry=False)
@@ -198,6 +199,7 @@ class TestQARunnerGraduation(unittest.TestCase):
                 verify_checks_fn=_verify_checks,
                 prior_delivery_fn=lambda *_a, **_kw: None,
                 recover_pr_fn=lambda *_a, **_kw: None,
+                program_code="GRAD",
             )
             DBOS.destroy(destroy_registry=False)
             DBOS(config=DBOSConfig(name="qa-grad-ci", system_database_url=f"sqlite:///{Path(td) / 'grad.sqlite'}"))

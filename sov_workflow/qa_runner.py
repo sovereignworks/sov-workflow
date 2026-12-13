@@ -16,10 +16,23 @@ from typing import Any
 
 from dbos import DBOS
 
-from .runtime import enqueue_partitioned, launch_service_dbos, make_queue
+from .runtime import enqueue_partitioned, launch_service_dbos, make_queue, validate_schema_name
 
 _STORY_CODE_RE = re.compile(r"^\s*([A-Z]{2,12}-\d+[A-Za-z0-9]*)\b")
 QA_SPRINT_QUEUE_NAME = "qa_sprints"
+
+
+def program_dbos_identity(program_code: str, schema: str | None = None) -> tuple[str, str, str, str]:
+    """Derive injective isolated per-program (schema, service_name, queue_name, app_version) for DBOS."""
+    raw = str(program_code or "").strip()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", raw):
+        raise ValueError(f"invalid_program_code:{program_code!r}")
+    slug = raw.lower()
+    target = str(schema or "").strip()
+    return (
+        validate_schema_name(f"wf_qa_{slug}" if (not target or target == "wf_qa") else target),
+        f"sov-qa-loop-{slug}", f"{QA_SPRINT_QUEUE_NAME}_{slug}", f"sov-qa-{slug}-v1",
+    )
 
 
 def _story_code(title: object) -> str:
@@ -81,6 +94,7 @@ class QARuntimeContext:
     reviewer_github_token_file: Path | None = None
     token_loader: Any = None
     gh_client_factory: Any = None
+    program_code: str = ""
 
 
 _CTX: QARuntimeContext | None = None
@@ -104,9 +118,11 @@ def refresh_github_clients(ctx: QARuntimeContext) -> None:
                 setattr(ctx, client_attr, ctx.gh_client_factory(fresh))
 
 
-def _require_ctx() -> QARuntimeContext:
+def _require_ctx(expected_program: str | None = None) -> QARuntimeContext:
     if _CTX is None:
         raise RuntimeError("qa_runtime_context_not_configured")
+    if expected_program and _CTX.program_code.strip().upper() != expected_program.strip().upper():
+        raise PermissionError(f"qa_runtime_program_mismatch:{_CTX.program_code or '<unbound>'}!={expected_program}")
     refresh_github_clients(_CTX)
     return _CTX
 
@@ -144,21 +160,18 @@ def _select_bound_sprint(sprints: list[dict[str, Any]], *, bound_sprint_id: str 
 @DBOS.step()
 def step_check_prior_delivery(story_id: str) -> dict[str, Any] | None:
     ctx = _require_ctx()
-    fn = ctx.prior_delivery_fn or importlib.import_module("sov_qa.loop").already_delivered
-    return fn(ctx.agile, story_id, f"{ctx.owner}/{ctx.short}")
+    return (ctx.prior_delivery_fn or importlib.import_module("sov_qa.loop").already_delivered)(ctx.agile, story_id, f"{ctx.owner}/{ctx.short}")
 
 
 @DBOS.step()
 def step_find_open_pr(story_id: str) -> dict[str, Any] | None:
     ctx = _require_ctx()
-    fn = ctx.recover_pr_fn or importlib.import_module("sov_qa.loop").recover_story_pr
-    return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id)
+    return (ctx.recover_pr_fn or importlib.import_module("sov_qa.loop").recover_story_pr)(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id)
 
 
 @DBOS.step()
 def step_transition_story(story_id: str, new_status: str) -> dict[str, Any]:
-    ctx = _require_ctx()
-    return dict(ctx.agile.rpc("transition_story", story_id=story_id, new_status=new_status) or {"ok": True})
+    return dict(_require_ctx().agile.rpc("transition_story", story_id=story_id, new_status=new_status) or {"ok": True})
 
 
 @DBOS.step()
@@ -299,8 +312,7 @@ def step_label_pr_needs_mark(pr_number: int) -> None:
 
 @DBOS.step()
 def step_pause_sprint(sprint_id: str, story_id: str, reason: str) -> dict[str, Any]:
-    ctx = _require_ctx()
-    ctx.agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"{reason}:{story_id}")
+    _require_ctx().agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"{reason}:{story_id}")
     return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": story_id, "reason": reason}
 
 
@@ -399,6 +411,7 @@ def _author_and_review_story(
 @DBOS.workflow()
 def run_sprint_workflow(program_code: str, sprint_id: str, max_story_attempts: int = 2, has_uat: bool = True) -> dict[str, Any]:
     """Durable DBOS sprint workflow: executes every unverified story with step-level crash recovery."""
+    _require_ctx(program_code)
     stories = step_fetch_sprint_stories(sprint_id)
     sprint_codes = {_story_code(s.get("title")) for s in stories} - {""}
     verified_codes = {_story_code(s.get("title")) for s in stories if s.get("status") in ("verified", "done")} - {""}
@@ -518,6 +531,7 @@ def _build_runtime_from_args(args: argparse.Namespace) -> QARuntimeContext:
         builder_github_token_file=Path(args.builder_github_token_file),
         reviewer_github_token_file=Path(args.reviewer_github_token_file),
         token_loader=qa_http.load_token_file, gh_client_factory=qa_http.GitHubClient,
+        program_code=str(args.program),
     )
 
 
@@ -548,16 +562,12 @@ def main(argv: list[str] | None = None) -> int:
             args.oracle_contract = str(binding["oracle_contract_path"])
     ctx = _build_runtime_from_args(args)
     set_qa_runtime(ctx)
-    runtime = launch_service_dbos(
-        "sov-qa-loop",
-        dsn_file=args.dbos_dsn_file,
-        schema=args.dbos_schema,
-        app_version="sov-qa-v1",
-    )
-    make_queue(QA_SPRINT_QUEUE_NAME, partition_concurrency=1)
+    db_schema, svc_name, queue_name, app_ver = program_dbos_identity(args.program, args.dbos_schema)
+    runtime = launch_service_dbos(svc_name, dsn_file=args.dbos_dsn_file, schema=db_schema, app_version=app_ver)
+    make_queue(queue_name, partition_concurrency=1)
     try:
         # Wait for any recovered in-flight workflow for this program first
-        for pending in DBOS.list_workflows(status=["PENDING", "ENQUEUED"], queue_name=QA_SPRINT_QUEUE_NAME):
+        for pending in DBOS.list_workflows(status=["PENDING", "ENQUEUED"], queue_name=queue_name):
             if pending.queue_partition_key == args.program:
                 res = DBOS.retrieve_workflow(pending.workflow_id).get_result()
                 print(json.dumps({"workflow_id": pending.workflow_id, "recovered": True, **res}, indent=2))
@@ -572,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
         sprint_id = str(sprint["id"])
         wf_id = f"qa_{args.program.lower()}_{sprint_id[:12]}_{int(time.time())}"
         handle = enqueue_partitioned(
-            QA_SPRINT_QUEUE_NAME,
+            queue_name,
             run_sprint_workflow,
             args.program,
             sprint_id,

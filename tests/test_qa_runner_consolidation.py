@@ -129,6 +129,7 @@ class QARunnerConsolidationTests(unittest.TestCase):
                 oracle_fn=lambda **_kw: {"ok": True, "passed": True},
                 prior_delivery_fn=lambda *_a, **_kw: None,
                 recover_pr_fn=fake_recover,
+                program_code="CANARY",
             )
             qa_runner.set_qa_runtime(ctx)
             DBOS.destroy(destroy_registry=False)

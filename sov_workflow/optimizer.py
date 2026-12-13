@@ -361,28 +361,20 @@ def render_opt_markdown(report: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="sov-opt", description="SovWorks bounded hill-climbing optimizer")
-    p.add_argument("--repo", required=True)
-    p.add_argument("--target-files", required=True, help="Comma-separated relative paths allowed to edit")
-    p.add_argument("--test-cmd", required=True)
-    p.add_argument("--bench-cmd", required=True)
-    p.add_argument("--goal", required=True)
-    p.add_argument("--direction", choices=("lower", "higher"), default="lower")
-    p.add_argument("--min-gain-pct", type=float, default=3.0)
-    p.add_argument("--target-factor", type=float, default=None)
-    p.add_argument("--trials", type=int, default=3)
-    p.add_argument("--warmup", type=int, default=1)
-    p.add_argument("--max-rounds", type=int, default=6)
-    p.add_argument("--select", default=None)
-    p.add_argument("--alias", default=None)
-    p.add_argument("--agent-url", default=DEFAULT_AGENT_URL)
-    p.add_argument("--agent-token-file", default=None)
-    p.add_argument("--deadline-s", type=float, default=240.0)
-    p.add_argument("--cmd-timeout-s", type=float, default=120.0)
-    p.add_argument("--workspace-repo", default=None, help="Enrolled sov-agent mirror repo for native writable workspace mode (no prompt file-stuffing)")
-    p.add_argument("--workspace-ref", default="main")
-    p.add_argument("--out-json", default=None)
-    p.add_argument("--out-md", default=None)
-    p.add_argument("--out-patch", default=None)
+    for flag, kw in (
+        ("--repo", {"required": True}), ("--target-files", {"required": True}),
+        ("--test-cmd", {"required": True}), ("--bench-cmd", {"required": True}), ("--goal", {"required": True}),
+        ("--direction", {"choices": ("lower", "higher"), "default": "lower"}),
+        ("--min-gain-pct", {"type": float, "default": 3.0}), ("--target-factor", {"type": float, "default": None}),
+        ("--trials", {"type": int, "default": 3}), ("--warmup", {"type": int, "default": 1}),
+        ("--max-rounds", {"type": int, "default": 6}), ("--select", {"default": None}),
+        ("--alias", {"default": None}), ("--agent-url", {"default": DEFAULT_AGENT_URL}),
+        ("--agent-token-file", {"default": None}), ("--deadline-s", {"type": float, "default": 240.0}),
+        ("--cmd-timeout-s", {"type": float, "default": 120.0}), ("--workspace-repo", {"default": None}),
+        ("--workspace-ref", {"default": "main"}), ("--out-json", {"default": None}),
+        ("--out-md", {"default": None}), ("--out-patch", {"default": None}),
+    ):
+        p.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = p.parse_args(argv)
     select = json.loads(args.select) if args.select else ({"alias": args.alias} if args.alias else {"alias": "author_fast"})
     rep = run_optimizer(
