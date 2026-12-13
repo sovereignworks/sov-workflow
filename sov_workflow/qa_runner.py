@@ -197,7 +197,8 @@ def step_wait_ci(sha: str) -> dict[str, Any]:
 @DBOS.step()
 def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
     ctx, rev, attempts = _require_ctx(), None, 0
-    for attempts in (1, 2):
+    for idx in (1, 2):
+        attempts = idx
         rev = dict(
             ctx.review_fn(
                 repo_slug=ctx.repo_slug, pr_number=pr_number, enrolled=ctx.enrolled, gh=ctx.gh_reviewer,
