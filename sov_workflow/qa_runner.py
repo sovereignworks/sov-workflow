@@ -52,7 +52,7 @@ _QA_CTX_DEFAULTS: dict[str, Any] = {
     "builder_github_token_file": None, "reviewer_github_token_file": None,
     "token_loader": None, "gh_client_factory": None, "program_code": "",
     "execution_mode": "autonomous_sprint", "stop_before_merge": False,
-    "enable_phase3_recovery": False,
+    "enable_phase3_recovery": False, "base_branch": "main", "deploy_config_override": None,
 }
 
 
@@ -115,9 +115,16 @@ def _supports_kw(fn: Any, name: str) -> bool:
 def step_find_open_pr(story_id: str, branch_name: str = "") -> dict[str, Any] | None:
     ctx = _require_ctx()
     fn = ctx.recover_pr_fn or importlib.import_module("sov_qa.loop").recover_story_pr
+    kw: dict[str, Any] = {}
     if branch_name:
-        return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id, branch_name=branch_name) if _supports_kw(fn, "branch_name") else None
-    return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id)
+        if not _supports_kw(fn, "branch_name"):
+            return None
+        kw["branch_name"] = branch_name
+    if ctx.base_branch != "main" or _supports_kw(fn, "base_branch"):
+        if not _supports_kw(fn, "base_branch"):
+            raise RuntimeError("recover_pr_fn_missing_base_branch")
+        kw["base_branch"] = ctx.base_branch
+    return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id, **kw)
 
 
 @DBOS.step()
@@ -129,7 +136,7 @@ def step_transition_story(story_id: str, new_status: str) -> dict[str, Any]:
 def step_author_story(
     story: dict[str, Any], pr_number: int | None, feedback: str, decision_brief: str = "",
     base_branch: str = "main", parent_commit_sha: str = "", branch_name: str = "", require_red_green: bool = False,
-    max_rounds: int | None = None,
+    max_rounds: int | None = None, reparent_onto_base: bool = False,
 ) -> dict[str, Any]:
     ctx = _require_ctx()
     extra: dict[str, Any] = {
@@ -137,6 +144,7 @@ def step_author_story(
             ("base_branch", base_branch if base_branch and base_branch != "main" else ""),
             ("parent_commit_sha", parent_commit_sha), ("branch_name", branch_name),
             ("require_red_green", True if require_red_green else None), ("max_rounds", max_rounds),
+            ("reparent_onto_base", True if reparent_onto_base else None),
         ) if v
     }
     if any(not _supports_kw(ctx.author_fn, k) for k in extra):
@@ -225,6 +233,15 @@ def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
 @DBOS.step()
 def step_ship_pr(pr_number: int, story_id: str, review_id: str | None) -> dict[str, Any]:
     ctx = _require_ctx()
+    extra: dict[str, Any] = {}
+    if ctx.base_branch != "main" or _supports_kw(ctx.ship_fn, "expected_base_branch"):
+        if not _supports_kw(ctx.ship_fn, "expected_base_branch"):
+            return {"ok": False, "delivered": False, "reason": "ship_fn_missing_expected_base_branch"}
+        extra["expected_base_branch"] = ctx.base_branch
+    if ctx.deploy_config_override is not None:
+        if not _supports_kw(ctx.ship_fn, "deploy_config_override"):
+            return {"ok": False, "delivered": False, "reason": "ship_fn_missing_deploy_config_override"}
+        extra["deploy_config_override"] = ctx.deploy_config_override
     return dict(
         ctx.ship_fn(
             repo_slug=ctx.repo_slug,
@@ -237,6 +254,7 @@ def step_ship_pr(pr_number: int, story_id: str, review_id: str | None) -> dict[s
             story_id=story_id,
             review_id=review_id,
             provenance_dir=ctx.provenance_dir,
+            **extra,
         )
     )
 
@@ -249,6 +267,11 @@ def step_run_oracle(
     deferred_story_codes: list[str],
 ) -> dict[str, Any]:
     ctx = _require_ctx()
+    extra: dict[str, Any] = {}
+    if ctx.base_branch != "main" or _supports_kw(ctx.oracle_fn, "base_branch"):
+        if not _supports_kw(ctx.oracle_fn, "base_branch"):
+            return {"ok": False, "passed": False, "reason": "oracle_fn_missing_base_branch"}
+        extra["base_branch"] = ctx.base_branch
     return dict(
         ctx.oracle_fn(
             repo_slug=ctx.repo_slug,
@@ -263,6 +286,7 @@ def step_run_oracle(
             uat_auth=ctx.uat_auth,
             oracle_contract_path=ctx.oracle_contract_path,
             deferred_story_codes=set(deferred_story_codes) or None,
+            **extra,
         )
     )
 
@@ -378,9 +402,10 @@ def _review_and_ship_repair(
 def _run_repair_author(
     story: dict[str, Any], *, pr_number: int | None, feedback: str, decision_brief: str,
     branch: str, require_red_green: bool, tel: dict[str, Any],
+    base_branch: str = "main", parent_commit_sha: str = "", reparent_onto_base: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    auth = step_author_story(story, pr_number, feedback, decision_brief, "main", "", branch, require_red_green, 1)
+    auth = step_author_story(story, pr_number, feedback, decision_brief, base_branch, parent_commit_sha, branch, require_red_green, 1, reparent_onto_base)
     bump_phase(tel, "coding", t0)
     tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
     return auth
@@ -395,7 +420,7 @@ def _ship_with_conflict_recovery(
     bump_phase(tel, "ship", t0)
     if not ctx.enable_phase3_recovery or shipped.get("delivered") or shipped.get("reason") not in ("merge_conflict", "branch_behind"):
         return shipped, False, None
-    reb = step_try_clean_rebase(branch, "main")
+    reb = step_try_clean_rebase(branch, ctx.base_branch)
     if reb.get("ok"):
         new_sha, rev_id = str(reb["rebased_sha"]), None
     else:
@@ -403,8 +428,9 @@ def _ship_with_conflict_recovery(
             return {**shipped, "budget": budget}, False, "conflict_repair_exhausted"
         auth = _run_repair_author(
             story, pr_number=pr_number,
-            feedback=f"Resolve real merge conflict against origin/main (files: {reb.get('conflict_files') or 'unknown'}) preserving story intent and keeping all tests passing.",
+            feedback=f"Resolve real merge conflict against origin/{ctx.base_branch} (files: {reb.get('conflict_files') or 'unknown'}) preserving both base changes and story intent, keeping all tests passing.",
             decision_brief=decision_brief, branch=branch, require_red_green=False, tel=tel,
+            base_branch=ctx.base_branch, parent_commit_sha=str(reb.get("base_sha") or ""), reparent_onto_base=True,
         )
         if not auth.get("ok"):
             return {**shipped, "repair_author": auth}, False, "conflict_repair_failed"
@@ -418,6 +444,7 @@ def _ship_with_conflict_recovery(
 
 def _resolve_oracle_repair_pr(
     story: dict[str, Any], *, sid: str, detail: str, decision_brief: str, tel: dict[str, Any],
+    base_branch: str = "main",
 ) -> tuple[int | None, str, str | None, bool, dict[str, Any] | None, str | None]:
     rbranch = f"repair/{sid[:12]}-r1"
     if (existing := step_find_open_pr(sid, rbranch)) is not None:
@@ -428,6 +455,7 @@ def _resolve_oracle_repair_pr(
         story, pr_number=None,
         feedback=f"Fix reproduced live Oracle product defect (keep original acceptance case unchanged; add regression test that fails before fix and passes after):\n{detail}",
         decision_brief=decision_brief, branch=rbranch, require_red_green=True, tel=tel,
+        base_branch=base_branch,
     )
     if not auth.get("ok") or auth.get("pr_number") is None:
         return None, "", None, False, {"repair_author": auth}, "oracle_repair_failed"
@@ -472,7 +500,7 @@ def _oracle_with_bounded_repair(
         return oracle_res, merge_sha, delivery_id, False, f"oracle_{cls}"
     if not (pinned_checks := list(oracle_res.get("failed_checks") or [])):
         return oracle_res, merge_sha, delivery_id, False, "oracle_not_reproducible_no_pinned_checks"
-    rpr, rsha, rev_id, needs_review, extra, err = _resolve_oracle_repair_pr(story, sid=sid, detail=detail, decision_brief=decision_brief, tel=tel)
+    rpr, rsha, rev_id, needs_review, extra, err = _resolve_oracle_repair_pr(story, sid=sid, detail=detail, decision_brief=decision_brief, tel=tel, base_branch=ctx.base_branch)
     if err or rpr is None:
         return {**oracle_res, **(extra or {})}, merge_sha, delivery_id, False, err or "oracle_repair_failed"
     rship, ship_err = _review_and_ship_repair(
@@ -506,7 +534,7 @@ def run_sprint_workflow(
     verified_codes = {_story_code(s.get("title")) for s in stories if s.get("status") in ("verified", "done")} - {""}
     completed_story_ids = [str(s["id"]) for s in stories if s.get("status") in ("verified", "done")]
     processed, tel = [], new_sprint_telemetry(ctx.execution_mode)
-    parent_branch, parent_sha = "main", ""
+    parent_branch, parent_sha = ctx.base_branch, ""
 
     def _finalize_autonomy() -> dict[str, Any]:
         rep = step_autonomy_report(sprint_id, stories)
@@ -546,7 +574,7 @@ def run_sprint_workflow(
                 auth, rev, pr_number, last_fail_reason, aux_err, recovered_in_story = _author_and_review_story(
                     program_code, sprint_id, story, sid=sid, open_pr=open_pr, max_story_attempts=max_story_attempts,
                     decision_brief=prior_brief, tel=tel,
-                    base_branch=parent_branch if effective_stop else "main",
+                    base_branch=parent_branch if effective_stop else ctx.base_branch,
                     parent_commit_sha=parent_sha if effective_stop else "",
                 )
                 if aux_err is not None:

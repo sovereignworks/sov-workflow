@@ -48,6 +48,12 @@ def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, An
         raise ValueError("execution_binding_contract_sha_mismatch")
     if data.get("execution_mode"):
         validate_execution_mode(str(data["execution_mode"]))
+    base_branch = str(data.get("base_branch") or "main").strip()
+    dep_raw, dep_sha = str(data.get("deploy_config_path") or "").strip(), str(data.get("deploy_config_sha256") or "").strip()
+    if base_branch != "main" and (not dep_raw or not dep_sha or not str(data.get("uat_url") or "").strip()):
+        raise ValueError("execution_binding_isolated_target_incomplete")
+    if dep_raw and dep_sha and (not (dpath := Path(dep_raw)).is_file() or hashlib.sha256(dpath.read_bytes()).hexdigest() != dep_sha):
+        raise ValueError("execution_binding_deploy_config_sha_mismatch")
     return data
 
 
@@ -56,14 +62,27 @@ def apply_execution_binding(args: Any) -> str | None:
     if not args.execution_binding:
         return args.sprint_id
     binding = load_execution_binding(Path(args.execution_binding), expected_program=args.program)
+    bound_base = str(binding.get("base_branch") or "main").strip()
+    cli_base = str(getattr(args, "base_branch", "main") or "main").strip()
+    if cli_base != "main" and cli_base != bound_base:
+        raise ValueError(f"execution_binding_base_branch_mismatch:{cli_base}!={bound_base}")
+    args.base_branch = bound_base
+    if (bound_dep := str(binding.get("deploy_config_path") or "").strip()):
+        cli_dep = str(getattr(args, "deploy_config", None) or "").strip()
+        if cli_dep and str(Path(cli_dep).resolve()) != str(Path(bound_dep).resolve()):
+            raise ValueError("execution_binding_deploy_config_mismatch")
+        args.deploy_config = bound_dep
     for val, attr in (
         (binding.get("oracle_contract_path"), "oracle_contract"),
         (binding.get("execution_mode"), "execution_mode"),
+        (binding.get("uat_url"), "uat_url"),
     ):
         if val:
             setattr(args, attr, str(val))
     if binding.get("stop_before_merge"):
         args.stop_before_merge = True
+    if binding.get("enable_phase3_recovery"):
+        args.enable_phase3_recovery = True
     return str(binding["sprint_id"])
 
 
@@ -270,6 +289,11 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     agent, agile = qa_http.AgentClient(author_tok, base_url=args.agent_url), qa_http.AgileClient(qa_http.load_token_file(args.agile_token_file), base_url=args.agile_url)
     if args.oracle_contract:
         qa_policy.load_validated_contract(Path(args.oracle_contract))
+    base_branch = qa_http.validate_branch(str(getattr(args, "base_branch", "main") or "main"))
+    dep_path = str(getattr(args, "deploy_config", None) or "").strip()
+    if base_branch != "main" and not dep_path:
+        raise ValueError("isolated_base_branch_requires_trusted_deploy_config")
+    deploy_override = qa_policy.load_deploy_config_file(dep_path, disallow_live_deploy=(base_branch != "main")) if dep_path else None
     return {
         "repo_slug": args.repo, "owner": owner, "short": short, "mirror_dir": Path(args.mirror_dir),
         "push_url": args.push_url, "enrolled": enrolled, "agent": agent,
@@ -301,6 +325,8 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "program_code": str(args.program), "execution_mode": validate_execution_mode(args.execution_mode),
         "stop_before_merge": bool(args.stop_before_merge),
         "enable_phase3_recovery": bool(getattr(args, "enable_phase3_recovery", False)),
+        "base_branch": base_branch,
+        "deploy_config_override": deploy_override,
     }
 
 
@@ -308,7 +334,7 @@ def parse_qa_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="sov-workflow-qa")
     for req_opt in ("--dbos-dsn-file", "--program", "--repo", "--mirror-dir", "--push-url", "--agent-token-file", "--agile-token-file", "--builder-github-token-file", "--reviewer-github-token-file"):
         parser.add_argument(req_opt, required=True)
-    for opt in ("--reviewer-agent-token-file", "--reviewer-agile-token-file", "--mirror-sync-cmd", "--uat-url", "--uat-auth-file", "--oracle-contract", "--execution-binding", "--sprint-id", "--plan-out", "--ledger-file", "--provenance-dir", "--select-model"):
+    for opt in ("--reviewer-agent-token-file", "--reviewer-agile-token-file", "--mirror-sync-cmd", "--uat-url", "--uat-auth-file", "--oracle-contract", "--execution-binding", "--sprint-id", "--plan-out", "--ledger-file", "--provenance-dir", "--select-model", "--deploy-config"):
         parser.add_argument(opt)
     for flag, kw in (
         ("--dbos-schema", {"default": "wf_qa"}), ("--enrolled-repos", {"default": "/etc/sovworks/enrolled-repos.json"}),
@@ -317,6 +343,7 @@ def parse_qa_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("--max-story-attempts", {"type": int, "default": 2}), ("--no-bwrap", {"action": "store_true"}),
         ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
         ("--stop-before-merge", {"action": "store_true"}), ("--enable-phase3-recovery", {"action": "store_true"}),
+        ("--base-branch", {"default": "main"}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     return parser.parse_args(argv)
