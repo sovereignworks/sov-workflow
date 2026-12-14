@@ -13,7 +13,12 @@ from typing import Any
 from dbos import DBOS, SetWorkflowID
 
 from sov_workflow import qa_runner
-from sov_workflow.runtime import launch_service_dbos, parse_qa_args
+from sov_workflow.runtime import (
+    build_sprint_autonomy_from_agile,
+    compute_sprint_autonomy_report,
+    launch_service_dbos,
+    parse_qa_args,
+)
 
 try:
     from sov_qa import ship as _ship_mod
@@ -424,6 +429,35 @@ class TestPhase3RestartAutonomyAndPinning(unittest.TestCase):
             self.assertTrue(res2["paused"])
             self.assertEqual(res2["reason"], "oracle_failed")
             self.assertEqual(auth2_n[0], 1)
+
+    def test_incomplete_accounting_exposes_unknown_and_resume_key_dedups_retries(self) -> None:
+        # 1) story_history RPC failure -> accounting_status='unknown', autonomy_status='unknown', is_assisted_sprint=None (NEVER False!).
+        class _TimeoutAgile:
+            def rpc(self, op: str, **kw: Any) -> Any:
+                raise TimeoutError("agile_timeout")
+
+        unk = build_sprint_autonomy_from_agile(_TimeoutAgile(), "sp-unk", [{"id": "st-1", "status": "verified"}])
+        self.assertEqual(unk["accounting_status"], "unknown")
+        self.assertEqual(unk["autonomy_status"], "unknown")
+        self.assertIsNone(unk["is_assisted_sprint"])
+
+        # 2) Paused sprint that completed verified with 0 intervention records -> unknown (cannot display autonomous!).
+        unattributed = compute_sprint_autonomy_report(
+            sprint_id="sp-unattr", stories=[{"id": "st-1", "status": "verified"}],
+            pauses=[{"sprint_id": "sp-unattr", "story_id": "st-1", "reason": "oracle_failed"}],
+        )
+        self.assertEqual(unattributed["accounting_status"], "unknown")
+        self.assertEqual(unattributed["autonomy_status"], "unknown")
+        self.assertIsNone(unattributed["is_assisted_sprint"])
+
+        # 3) Retried resume with same resume_key -> exactly 1 episode (no double-count!).
+        ev = {"kind": "intervention", "summary": json.dumps({"event": "resume_paused_sprint", "resume_key": "rk-42", "sprint_id": "sp-rk", "story_id": "st-1", "ts": "2026-12-14T01:00:00Z"})}
+        ag_dup = _MemoryAgile([{"id": "st-1", "status": "verified"}], evidence={"st-1": [ev, dict(ev)]})
+        rep = build_sprint_autonomy_from_agile(ag_dup, "sp-rk", ag_dup.stories)
+        self.assertEqual(rep["accounting_status"], "complete")
+        self.assertEqual(rep["autonomy_status"], "assisted")
+        self.assertTrue(rep["is_assisted_sprint"])
+        self.assertEqual(rep["assisted_episode_count"], 1)
 
 
 if __name__ == "__main__":

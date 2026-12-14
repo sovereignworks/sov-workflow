@@ -31,8 +31,7 @@ EXECUTION_MODES: tuple[str, ...] = ("autonomous_sprint", "architect_direct")
 
 def validate_execution_mode(mode: str | None) -> str:
     """Validate execution_mode against explicit opt-in modes (default autonomous_sprint)."""
-    val = str(mode or "autonomous_sprint").strip()
-    if val not in EXECUTION_MODES:
+    if (val := str(mode or "autonomous_sprint").strip()) not in EXECUTION_MODES:
         raise ValueError(f"invalid_execution_mode:{val!r}")
     return val
 
@@ -113,9 +112,7 @@ def consume_repair_budget_in_agile(
 
 
 def _match_sprint_story(ev: dict[str, Any], sprint_id: str, story_ids: set[str]) -> str:
-    sid = str(ev.get("story_id") or "").strip()
-    ev_sprint = str(ev.get("sprint_id") or "").strip()
-    return sid if sid in story_ids and (not ev_sprint or ev_sprint == sprint_id) else ""
+    return sid if (sid := str(ev.get("story_id") or "").strip()) in story_ids and str(ev.get("sprint_id") or "").strip() in ("", sprint_id) else ""
 
 
 def _build_story_episodes(
@@ -156,6 +153,17 @@ def _count_story_outcomes(stories: list[dict[str, Any]], by_sid: dict[str, dict[
     return {"reviewed": reviewed, "integrated": integrated, "acceptance_verified": verified}
 
 
+def _dedupe_resumes(resumes: Any) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    return [r for r in resumes if not (rk := str(r.get("resume_key") or "").strip()) or (rk not in seen and not seen.add(rk))]
+
+
+def _autonomy_flags(has_episodes: bool, incomplete: bool) -> dict[str, Any]:
+    if has_episodes:
+        return {"is_assisted_sprint": True, "accounting_status": "unknown" if incomplete else "complete", "autonomy_status": "assisted"}
+    return {"is_assisted_sprint": None if incomplete else False, "accounting_status": "unknown" if incomplete else "complete", "autonomy_status": "unknown" if incomplete else "autonomous"}
+
+
 def compute_sprint_autonomy_report(
     *,
     sprint_id: str,
@@ -166,13 +174,14 @@ def compute_sprint_autonomy_report(
     resumes: list[dict[str, Any]] = (),
     external_prs: list[dict[str, Any]] = (),
     reviews: list[dict[str, Any]] = (),
+    accounting_incomplete: bool = False,
 ) -> dict[str, Any]:
     """Link pause/repair_pr/delivery/resume by (sprint_id, story_id) into assisted episodes without false positives."""
     story_ids = {str(s["id"]) for s in stories if s.get("id")}
     by_sid = {sid: {"pauses": [], "repairs": [], "deliveries": [], "resumes": [], "approved_reviews": []} for sid in story_ids}
     unknown: list[dict[str, Any]] = []
     ok_reviews = [r for r in reviews if isinstance(r, dict) and str(r.get("status") or "").lower() in ("approved", "merged")]
-    for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", resumes), ("approved_reviews", ok_reviews)):
+    for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", _dedupe_resumes(resumes)), ("approved_reviews", ok_reviews)):
         for ev in items:
             if sid := _match_sprint_story(ev, sprint_id, story_ids):
                 by_sid[sid][bucket].append(dict(ev))
@@ -182,11 +191,13 @@ def compute_sprint_autonomy_report(
         ep for sid in sorted(story_ids)
         for ep in _build_story_episodes(sprint_id, sid, by_sid[sid]["pauses"], by_sid[sid]["repairs"], by_sid[sid]["deliveries"], by_sid[sid]["resumes"])
     ]
+    outcomes = _count_story_outcomes(stories, by_sid)
+    incomplete = bool(accounting_incomplete) or (bool(pauses) and not episodes and outcomes["acceptance_verified"] > 0)
     return {
-        "sprint_id": sprint_id, "outcomes": _count_story_outcomes(stories, by_sid),
+        "sprint_id": sprint_id, "outcomes": outcomes,
         "assisted_episodes": episodes, "assisted_episode_count": len(episodes),
         "assisted_story_ids": sorted({ep["story_id"] for ep in episodes}),
-        "is_assisted_sprint": bool(episodes),
+        **_autonomy_flags(bool(episodes), incomplete),
         "unknown_external_prs": unknown, "unknown_external_pr_count": len(unknown),
     }
 
@@ -201,26 +212,29 @@ def _parse_intervention_ev(ev: dict[str, Any], sprint_id: str, sid: str) -> dict
 
 
 def build_sprint_autonomy_from_agile(
-    agile: Any, sprint_id: str, stories: list[dict[str, Any]], *, external_prs: list[dict[str, Any]] = (),
+    agile: Any, sprint_id: str, stories: list[dict[str, Any]], *, external_prs: list[dict[str, Any]] = (), accounting_incomplete: bool = False,
 ) -> dict[str, Any]:
     """Assemble operator-visible autonomy report from real Agile story_history (Control interventions, reviews, deliveries)."""
-    resumes, deliveries, reviews = [], [], []
+    resumes, deliveries, reviews, incomplete = [], [], [], bool(accounting_incomplete)
     for s in stories:
         if not (sid := str(s.get("id") or "")):
             continue
-        hist = agile.rpc("story_history", story_id=sid) or {}
+        try:
+            hist = agile.rpc("story_history", story_id=sid)
+        except Exception:  # noqa: BLE001
+            hist = None
         if not isinstance(hist, dict):
+            incomplete = True
             continue
         resumes.extend(_parse_intervention_ev(ev, sprint_id, sid) for ev in (hist.get("evidence") or []) if isinstance(ev, dict) and ev.get("kind") == "intervention")
         deliveries.extend({**d, "sprint_id": sprint_id, "story_id": sid} for d in (hist.get("deliveries") or []) if isinstance(d, dict) and d.get("status") == "verified")
         reviews.extend({**r, "sprint_id": sprint_id, "story_id": sid} for r in (hist.get("reviews") or []) if isinstance(r, dict))
-    return compute_sprint_autonomy_report(sprint_id=sprint_id, stories=stories, deliveries=deliveries, resumes=resumes, external_prs=list(external_prs), reviews=reviews)
+    return compute_sprint_autonomy_report(sprint_id=sprint_id, stories=stories, deliveries=deliveries, resumes=resumes, external_prs=list(external_prs), reviews=reviews, accounting_incomplete=incomplete)
 
 
 def program_dbos_identity(program_code: str, schema: str | None = None, queue_prefix: str = "qa_sprints") -> tuple[str, str, str, str]:
     """Derive injective isolated per-program (schema, service_name, queue_name, app_version) for DBOS."""
-    raw = str(program_code or "").strip()
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", raw):
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", raw := str(program_code or "").strip()):
         raise ValueError(f"invalid_program_code:{program_code!r}")
     slug, target = raw.lower(), str(schema or "").strip()
     return (
@@ -343,11 +357,9 @@ def load_prior_brief_from_agile(agile: Any, story_ids: list[str]) -> str:
 
 def collect_stage_usage(tel: dict[str, Any], *, stage: str, items: list[dict[str, Any]] | None) -> None:
     """Append actual model/lane/token usage records into sprint telemetry."""
-    usage_list = tel.setdefault("usage", [])
-    keys = ("call_id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens")
     for item in items or []:
-        if isinstance(item, dict) and (rec := {k: item[k] for k in keys if item.get(k) is not None}):
-            usage_list.append({"stage": stage, **rec})
+        if isinstance(item, dict) and (rec := {k: item[k] for k in ("call_id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens") if item.get(k) is not None}):
+            tel.setdefault("usage", []).append({"stage": stage, **rec})
 
 _SCHEMA_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
@@ -356,8 +368,7 @@ _SENSITIVE_KEY_RE = re.compile(r"(token|password|passwd|secret|dsn|authorization
 
 def validate_schema_name(schema: str) -> str:
     """Validate a PostgreSQL workflow schema identifier against strict allowlist characters."""
-    s = str(schema or "").strip()
-    if not _SCHEMA_RE.match(s):
+    if not _SCHEMA_RE.match(s := str(schema or "").strip()):
         raise ValueError(f"invalid_workflow_schema:{s!r}")
     return s
 
@@ -437,10 +448,8 @@ def enqueue_partitioned[R](
     workflow_id: str | None = None, deduplication_id: str | None = None, **kwargs: Any,
 ) -> WorkflowHandle[R]:
     """Durably enqueue a DBOS workflow onto a partitioned queue with optional workflow & dedup IDs."""
-    opts = SetEnqueueOptions(queue_partition_key=partition_key, deduplication_id=deduplication_id)
-    qname = queue if isinstance(queue, str) else queue.name
-    with (SetWorkflowID(workflow_id) if workflow_id else contextlib.nullcontext()), opts:
-        return DBOS.enqueue_workflow(qname, fn, *args, **kwargs)
+    with (SetWorkflowID(workflow_id) if workflow_id else contextlib.nullcontext()), SetEnqueueOptions(queue_partition_key=partition_key, deduplication_id=deduplication_id):
+        return DBOS.enqueue_workflow(queue if isinstance(queue, str) else queue.name, fn, *args, **kwargs)
 
 
 def wait_signal(topic: str, *, timeout_seconds: float = 3600.0, suspend: bool = False) -> Any:
