@@ -89,7 +89,9 @@ def _base_ctx(td: str, agile: _AgileStub, **overrides: Any) -> qa_runner.QARunti
         "prior_delivery_fn": lambda agile, sid, repo: None,
         "recover_pr_fn": lambda gh, agile, owner, short, sid, **kw: None,
         "classify_oracle_fn": _classify_oracle_failure,
+        "replay_plan_fn": lambda plan, url, **kw: {"ok": True, "total": len(plan.get("checks") or []), "results": [{"ok": True}]},
         "rebase_fn": lambda *a, **k: {"ok": False, "reason": "text_conflict", "conflict_files": ["app.py"]},
+        "enable_phase3_recovery": True,
     }
     defaults.update(overrides)
     return qa_runner.QARuntimeContext(**defaults)
@@ -120,17 +122,29 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
             assisted_sprints += int(rep["is_assisted_sprint"])
         self.assertEqual(assisted_sprints, 3)
 
-        # Unrelated concurrent PR during sprint window (no story link, missing trailer) -> unknown, NOT intervention!
-        clean_rep = compute_sprint_autonomy_report(
+        # Bare in_review without approved review MUST NOT count as reviewed; unlinked external PR -> unknown, NOT intervention!
+        unapproved_rep = compute_sprint_autonomy_report(
             sprint_id="sprint-clean",
             stories=[{"id": "S-1", "status": "in_review", "stopped_before_merge": True}, {"id": "S-2", "status": "in_review", "merged": True}],
             external_prs=[{"pr_number": 999, "title": "Docs typo by human", "ts": "2026-12-13T10:05:00Z"}],
+            reviews=[{"sprint_id": "sprint-clean", "story_id": "S-1", "status": "open"}],
         )
-        self.assertFalse(clean_rep["is_assisted_sprint"])
-        self.assertEqual(clean_rep["assisted_episode_count"], 0)
-        self.assertEqual(clean_rep["unknown_external_pr_count"], 1)
-        self.assertEqual(clean_rep["unknown_external_prs"][0]["attribution"], "unknown")
-        self.assertEqual(clean_rep["outcomes"], {"reviewed": 2, "integrated": 1, "acceptance_verified": 0})
+        self.assertFalse(unapproved_rep["is_assisted_sprint"])
+        self.assertEqual(unapproved_rep["assisted_episode_count"], 0)
+        self.assertEqual(unapproved_rep["unknown_external_pr_count"], 1)
+        self.assertEqual(unapproved_rep["unknown_external_prs"][0]["attribution"], "unknown")
+        self.assertEqual(unapproved_rep["outcomes"], {"reviewed": 0, "integrated": 1, "acceptance_verified": 0})
+
+        # Once real approved/merged reviews exist in Agile, reviewed counts accurately.
+        approved_rep = compute_sprint_autonomy_report(
+            sprint_id="sprint-clean",
+            stories=[{"id": "S-1", "status": "in_review", "stopped_before_merge": True}, {"id": "S-2", "status": "in_review", "merged": True}],
+            reviews=[
+                {"sprint_id": "sprint-clean", "story_id": "S-1", "status": "approved"},
+                {"sprint_id": "sprint-clean", "story_id": "S-2", "status": "merged"},
+            ],
+        )
+        self.assertEqual(approved_rep["outcomes"], {"reviewed": 2, "integrated": 1, "acceptance_verified": 0})
 
         # Manual resume without a PR -> 1 assisted episode.
         resume_only = compute_sprint_autonomy_report(
@@ -220,12 +234,13 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
             self.assertEqual(auth_n[0], 1)  # 0 LLM tokens for clean rebase!
             self.assertEqual(rev_n[0], 2)   # fresh independent review after rebase!
 
-            # 3c: text_conflict -> max-1 author repair -> fresh review -> 2nd conflict pauses cleanly!
+            # 3c: text_conflict -> max-1 author repair (max_rounds=1) -> fresh review -> 2nd conflict pauses cleanly!
             agile3 = _AgileStub([{"id": "st-conf2", "title": "P3-03 Double Conflict", "status": "ready"}])
-            auth3_n, rev3_n = [0], [0]
+            auth3_calls: list[dict[str, Any]] = []
+            rev3_n = [0]
             ctx3 = _base_ctx(
                 td, agile3,
-                author_fn=lambda s, **kw: auth3_n.__setitem__(0, auth3_n[0] + 1) or {"ok": True, "pr_number": 7, "branch": "story/st-conf2", "commit_sha": f"{auth3_n[0]}" * 40, "review_id": f"r{auth3_n[0]}"},
+                author_fn=lambda s, **kw: auth3_calls.append(dict(kw)) or {"ok": True, "pr_number": 7, "branch": "story/st-conf2", "commit_sha": f"{len(auth3_calls)}" * 40, "review_id": f"r{len(auth3_calls)}"},
                 review_fn=lambda **kw: rev3_n.__setitem__(0, rev3_n[0] + 1) or {"approved": True, "author_family": "openai"},
                 ship_fn=lambda **kw: {"ok": False, "delivered": False, "reason": "merge_conflict"},
                 rebase_fn=lambda *a, **k: {"ok": False, "reason": "text_conflict", "conflict_files": ["app.py"]},
@@ -234,7 +249,8 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
             res3 = _run_wf(td, "p3-conf2", ctx3, wf_id="wf-conf2-1")
             self.assertTrue(res3["paused"])
             self.assertEqual(res3["reason"], "conflict_repair_exhausted")
-            self.assertEqual(auth3_n[0], 2)  # original + max 1 repair!
+            self.assertEqual(len(auth3_calls), 2)  # original + max 1 repair!
+            self.assertEqual(auth3_calls[1].get("max_rounds"), 1)
             self.assertEqual(rev3_n[0], 2)   # fresh review on repair!
             self.assertEqual(res3["blocker"]["next_owner"], "operator")
 
@@ -271,22 +287,28 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
                     return {
                         "ok": True, "passed": False, "summary": "header missing",
                         "defects": [{"title": "Missing header", "repro": "GET /echo-headers", "expected": "X-Foo present", "actual": "X-Foo omitted"}],
+                        "failed_checks": [{"name": "chk_echo", "method": "GET", "path": "/echo-headers", "expect_status": 200}],
                     }
                 return {"ok": True, "passed": True, "summary": "all checks pass"}
 
             ship_n = [0]
+            replayed: list[list[dict[str, Any]]] = []
             ctx_fix = _base_ctx(
                 td, agile_fix, execution_mode="architect_direct",
                 author_fn=fake_author_fix,
                 review_fn=lambda **kw: {"approved": True, "author_family": "openai"},
                 ship_fn=lambda **kw: ship_n.__setitem__(0, ship_n[0] + 1) or {"ok": True, "delivered": True, "merge_sha": ("c" if ship_n[0] == 1 else "f") * 40, "delivery_id": f"del-{ship_n[0]}"},
                 oracle_fn=fake_oracle_fix,
+                replay_plan_fn=lambda plan, url, **kw: replayed.append(list(plan["checks"])) or {"ok": True, "total": 1, "results": [{"ok": True}]},
             )
             res_fix = _run_wf(td, "p3-fix", ctx_fix, wf_id="wf-fix-1")
             self.assertTrue(res_fix["ok"], res_fix)
             self.assertEqual(len(author_calls), 2)
             self.assertTrue(author_calls[1].get("require_red_green"))
+            self.assertEqual(author_calls[1].get("max_rounds"), 1)
             self.assertEqual(author_calls[1].get("branch_name"), "repair/st-fix-r1")
+            self.assertEqual(len(replayed), 1)
+            self.assertEqual(replayed[0][0]["path"], "/echo-headers")
             self.assertEqual(res_fix["processed"][0]["merge_sha"], "f" * 40)
             self.assertEqual(res_fix["processed"][0]["oracle"]["repaired_build_sha"], "f" * 40)
             self.assertEqual(res_fix["sprint_telemetry"]["outcomes"], {"reviewed": 1, "integrated": 1, "acceptance_verified": 1})
@@ -302,7 +324,11 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
             def fake_oracle_a(**kw: Any) -> dict[str, Any]:
                 oracle_a[0] += 1
                 if oracle_a[0] == 1:
-                    return {"ok": True, "passed": False, "summary": "bug", "defects": [{"title": "bug", "repro": "GET /x", "expected": "1", "actual": "2"}]}
+                    return {
+                        "ok": True, "passed": False, "summary": "bug",
+                        "defects": [{"title": "bug", "repro": "GET /x", "expected": "1", "actual": "2"}],
+                        "failed_checks": [{"name": "chk_x", "method": "GET", "path": "/x", "expect_status": 200}],
+                    }
                 return {"ok": True, "passed": True}
 
             ctx_a = _base_ctx(
@@ -332,7 +358,11 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
             def fake_oracle_b(**kw: Any) -> dict[str, Any]:
                 oracle_b[0] += 1
                 if oracle_b[0] == 1:
-                    return {"ok": True, "passed": False, "summary": "bug", "defects": [{"title": "bug", "repro": "GET /x", "expected": "1", "actual": "2"}]}
+                    return {
+                        "ok": True, "passed": False, "summary": "bug",
+                        "defects": [{"title": "bug", "repro": "GET /x", "expected": "1", "actual": "2"}],
+                        "failed_checks": [{"name": "chk_x", "method": "GET", "path": "/x", "expect_status": 200}],
+                    }
                 return {"ok": True, "passed": True}
 
             ctx_b = _base_ctx(
@@ -363,7 +393,11 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
                 author_fn=lambda s, **kw: author_c.__setitem__(0, author_c[0] + 1) or {"ok": True},
                 review_fn=lambda **kw: {"approved": True},
                 ship_fn=lambda **kw: {"ok": True, "delivered": True},
-                oracle_fn=lambda **kw: {"ok": True, "passed": False, "summary": "still broken", "defects": [{"title": "bug", "repro": "GET /x", "expected": "1", "actual": "2"}]},
+                oracle_fn=lambda **kw: {
+                    "ok": True, "passed": False, "summary": "still broken",
+                    "defects": [{"title": "bug", "repro": "GET /x", "expected": "1", "actual": "2"}],
+                    "failed_checks": [{"name": "chk_x", "method": "GET", "path": "/x", "expect_status": 200}],
+                },
             )
             res_c = _run_wf(td, "p3-crash-c", ctx_c, wf_id="wf-crash-c-restart")
             self.assertTrue(res_c["paused"])
@@ -389,7 +423,11 @@ class TestPhase3AutonomyAndRecovery(unittest.TestCase):
                 td, agile, author_fn=legacy_author, recover_pr_fn=legacy_recover,
                 review_fn=lambda **kw: {"approved": True, "author_family": "openai"},
                 ship_fn=lambda **kw: {"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "del-leg"},
-                oracle_fn=lambda **kw: {"ok": True, "passed": False, "summary": "bug", "defects": [{"title": "b", "repro": "GET /x", "expected": "1", "actual": "2"}]},
+                oracle_fn=lambda **kw: {
+                    "ok": True, "passed": False, "summary": "bug",
+                    "defects": [{"title": "b", "repro": "GET /x", "expected": "1", "actual": "2"}],
+                    "failed_checks": [{"name": "chk_x", "method": "GET", "path": "/x", "expect_status": 200}],
+                },
             )
             res = _run_wf(td, "p3-leg", ctx, wf_id="wf-leg-1")
             self.assertTrue(res["paused"])

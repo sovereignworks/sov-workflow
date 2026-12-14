@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,7 +18,6 @@ from typing import Any
 from dbos import (
     DBOS,
     DBOSClient,
-    DBOSConfig,
     DBOSPortableJSONSerializer,
     Queue,
     SetEnqueueOptions,
@@ -44,10 +45,8 @@ def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, An
     if str(data.get("program") or "") != expected_program or not str(data.get("sprint_id") or "").strip():
         raise ValueError(f"execution_binding_program_mismatch:{data.get('program')}!={expected_program}")
     cpath_raw, want_sha = str(data.get("oracle_contract_path") or "").strip(), str(data.get("oracle_contract_sha256") or "").strip()
-    if cpath_raw and want_sha:
-        cpath = Path(cpath_raw)
-        if not cpath.is_file() or hashlib.sha256(cpath.read_bytes()).hexdigest() != want_sha:
-            raise ValueError("execution_binding_contract_sha_mismatch")
+    if cpath_raw and want_sha and (not (cpath := Path(cpath_raw)).is_file() or hashlib.sha256(cpath.read_bytes()).hexdigest() != want_sha):
+        raise ValueError("execution_binding_contract_sha_mismatch")
     if data.get("execution_mode"):
         validate_execution_mode(str(data["execution_mode"]))
     return data
@@ -55,9 +54,8 @@ def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, An
 
 def apply_execution_binding(args: Any) -> str | None:
     """Apply immutable execution_binding overrides onto parsed CLI args and return bound sprint_id."""
-    bound_sprint_id: str | None = args.sprint_id
     if not args.execution_binding:
-        return bound_sprint_id
+        return args.sprint_id
     binding = load_execution_binding(Path(args.execution_binding), expected_program=args.program)
     for val, attr in (
         (binding.get("oracle_contract_path"), "oracle_contract"),
@@ -82,8 +80,8 @@ def new_sprint_telemetry(execution_mode: str = "autonomous_sprint") -> dict[str,
     }
 
 
-def bump_phase(tel: dict[str, Any], phase: str, t0: float, now: float) -> None:
-    tel["phase_timings_s"][phase] = round(float(tel["phase_timings_s"][phase]) + (now - t0), 4)
+def bump_phase(tel: dict[str, Any], phase: str, t0: float, now: float | None = None) -> None:
+    tel["phase_timings_s"][phase] = round(float(tel["phase_timings_s"][phase]) + ((time.monotonic() if now is None else now) - t0), 4)
     tel["stage_timestamps"][f"{phase}_done_at"] = utc_now_iso()
 
 
@@ -107,12 +105,11 @@ def consume_repair_budget_in_agile(
     )
     if used >= max_attempts:
         return {"allowed": False, "kind": kind, "used": used, "max_attempts": max_attempts}
-    attempt = used + 1
     agile.rpc(
         "record_evidence", story_id=story_id, kind="repair_budget", passed=True,
-        summary=f"{kind}:attempt={attempt}:{detail}"[:300],
+        summary=f"{kind}:attempt={used + 1}:{detail}"[:300],
     )
-    return {"allowed": True, "kind": kind, "attempt": attempt, "used": attempt, "max_attempts": max_attempts}
+    return {"allowed": True, "kind": kind, "attempt": used + 1, "used": used + 1, "max_attempts": max_attempts}
 
 
 def _match_sprint_story(ev: dict[str, Any], sprint_id: str, story_ids: set[str]) -> str:
@@ -149,10 +146,11 @@ def _build_story_episodes(
 def _count_story_outcomes(stories: list[dict[str, Any]], by_sid: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, int]:
     reviewed = integrated = verified = 0
     for s in stories:
-        status, stopped = s.get("status"), bool(s.get("stopped_before_merge"))
-        reviewed += int(bool(s.get("reviewed")) or status in ("in_review", "verified", "done"))
+        sid, status, stopped = str(s.get("id") or ""), s.get("status"), bool(s.get("stopped_before_merge"))
+        approved_rev = bool(by_sid.get(sid, {}).get("approved_reviews"))
+        reviewed += int(bool(s.get("reviewed") or s.get("approved")) or approved_rev or status in ("verified", "done"))
         if not stopped:
-            has_del = bool(by_sid.get(str(s.get("id") or ""), {}).get("deliveries"))
+            has_del = bool(by_sid.get(sid, {}).get("deliveries"))
             integrated += int(bool(s.get("merged")) or has_del or status in ("verified", "done"))
             verified += int(status in ("verified", "done"))
     return {"reviewed": reviewed, "integrated": integrated, "acceptance_verified": verified}
@@ -167,12 +165,14 @@ def compute_sprint_autonomy_report(
     deliveries: list[dict[str, Any]] = (),
     resumes: list[dict[str, Any]] = (),
     external_prs: list[dict[str, Any]] = (),
+    reviews: list[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Link pause/repair_pr/delivery/resume by (sprint_id, story_id) into assisted episodes without false positives."""
     story_ids = {str(s["id"]) for s in stories if s.get("id")}
-    by_sid = {sid: {"pauses": [], "repairs": [], "deliveries": [], "resumes": []} for sid in story_ids}
+    by_sid = {sid: {"pauses": [], "repairs": [], "deliveries": [], "resumes": [], "approved_reviews": []} for sid in story_ids}
     unknown: list[dict[str, Any]] = []
-    for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", resumes)):
+    ok_reviews = [r for r in reviews if isinstance(r, dict) and str(r.get("status") or "").lower() in ("approved", "merged")]
+    for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", resumes), ("approved_reviews", ok_reviews)):
         for ev in items:
             if sid := _match_sprint_story(ev, sprint_id, story_ids):
                 by_sid[sid][bucket].append(dict(ev))
@@ -189,6 +189,32 @@ def compute_sprint_autonomy_report(
         "is_assisted_sprint": bool(episodes),
         "unknown_external_prs": unknown, "unknown_external_pr_count": len(unknown),
     }
+
+
+def _parse_intervention_ev(ev: dict[str, Any], sprint_id: str, sid: str) -> dict[str, Any]:
+    raw = str(ev.get("summary") or "").strip()
+    try:
+        data = json.loads(raw) if raw.startswith("{") else {}
+    except ValueError:
+        data = {}
+    return {"sprint_id": sprint_id, "story_id": sid, "summary": raw[:200], **(data if isinstance(data, dict) else {})}
+
+
+def build_sprint_autonomy_from_agile(
+    agile: Any, sprint_id: str, stories: list[dict[str, Any]], *, external_prs: list[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Assemble operator-visible autonomy report from real Agile story_history (Control interventions, reviews, deliveries)."""
+    resumes, deliveries, reviews = [], [], []
+    for s in stories:
+        if not (sid := str(s.get("id") or "")):
+            continue
+        hist = agile.rpc("story_history", story_id=sid) or {}
+        if not isinstance(hist, dict):
+            continue
+        resumes.extend(_parse_intervention_ev(ev, sprint_id, sid) for ev in (hist.get("evidence") or []) if isinstance(ev, dict) and ev.get("kind") == "intervention")
+        deliveries.extend({**d, "sprint_id": sprint_id, "story_id": sid} for d in (hist.get("deliveries") or []) if isinstance(d, dict) and d.get("status") == "verified")
+        reviews.extend({**r, "sprint_id": sprint_id, "story_id": sid} for r in (hist.get("reviews") or []) if isinstance(r, dict))
+    return compute_sprint_autonomy_report(sprint_id=sprint_id, stories=stories, deliveries=deliveries, resumes=resumes, external_prs=list(external_prs), reviews=reviews)
 
 
 def program_dbos_identity(program_code: str, schema: str | None = None, queue_prefix: str = "qa_sprints") -> tuple[str, str, str, str]:
@@ -224,12 +250,10 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     )
     enrolled = qa_policy.load_enrolled_repos(Path(args.enrolled_repos))
     owner, short = qa_policy.assert_external_product_repo(args.repo, enrolled)
-    author_tok = qa_http.load_token_file(args.agent_token_file)
-    rev_tok = qa_http.load_token_file(args.reviewer_agent_token_file) if args.reviewer_agent_token_file else None
+    author_tok, rev_tok = qa_http.load_token_file(args.agent_token_file), (qa_http.load_token_file(args.reviewer_agent_token_file) if args.reviewer_agent_token_file else None)
     if rev_tok is not None and rev_tok == author_tok:
         raise ValueError("reviewer_agent_token_must_differ_from_author")
-    agent = qa_http.AgentClient(author_tok, base_url=args.agent_url)
-    agile = qa_http.AgileClient(qa_http.load_token_file(args.agile_token_file), base_url=args.agile_url)
+    agent, agile = qa_http.AgentClient(author_tok, base_url=args.agent_url), qa_http.AgileClient(qa_http.load_token_file(args.agile_token_file), base_url=args.agile_url)
     if args.oracle_contract:
         qa_policy.load_validated_contract(Path(args.oracle_contract))
     return {
@@ -255,12 +279,14 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "prior_delivery_fn": qa_loop.already_delivered, "recover_pr_fn": qa_loop.recover_story_pr,
         "select_sprint_fn": qa_loop.select_active_sprint, "rebase_fn": getattr(qa_ship, "try_clean_rebase", None),
         "classify_oracle_fn": getattr(qa_qgate, "classify_oracle_failure", None),
+        "replay_plan_fn": getattr(qa_oracle, "replay_qa_plan", None),
         "github_actions_app_id": int(qa_ship.GITHUB_ACTIONS_APP_ID), "review_check_name": str(qa_review.REVIEW_CHECK_NAME),
         "builder_github_token_file": Path(args.builder_github_token_file),
         "reviewer_github_token_file": Path(args.reviewer_github_token_file),
         "token_loader": qa_http.load_token_file, "gh_client_factory": qa_http.GitHubClient,
         "program_code": str(args.program), "execution_mode": validate_execution_mode(args.execution_mode),
         "stop_before_merge": bool(args.stop_before_merge),
+        "enable_phase3_recovery": bool(getattr(args, "enable_phase3_recovery", False)),
     }
 
 
@@ -276,7 +302,7 @@ def parse_qa_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("--review-app-id", {"type": int, "required": True}), ("--ci-check", {"default": "test"}),
         ("--max-story-attempts", {"type": int, "default": 2}), ("--no-bwrap", {"action": "store_true"}),
         ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
-        ("--stop-before-merge", {"action": "store_true"}),
+        ("--stop-before-merge", {"action": "store_true"}), ("--enable-phase3-recovery", {"action": "store_true"}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     return parser.parse_args(argv)
@@ -320,10 +346,8 @@ def collect_stage_usage(tel: dict[str, Any], *, stage: str, items: list[dict[str
     usage_list = tel.setdefault("usage", [])
     keys = ("call_id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens")
     for item in items or []:
-        if isinstance(item, dict):
-            rec = {k: item[k] for k in keys if item.get(k) is not None}
-            if rec:
-                usage_list.append({"stage": stage, **rec})
+        if isinstance(item, dict) and (rec := {k: item[k] for k in keys if item.get(k) is not None}):
+            usage_list.append({"stage": stage, **rec})
 
 _SCHEMA_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
@@ -348,28 +372,17 @@ def scrub_secrets_obj(value: Any, *, _depth: int = 0) -> Any:
     if _depth > 16:
         return "<truncated>"
     if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            ks = str(k)
-            if _SENSITIVE_KEY_RE.search(ks):
-                out[ks] = "<redacted>"
-            else:
-                out[ks] = scrub_secrets_obj(v, _depth=_depth + 1)
-        return out
+        return {str(k): ("<redacted>" if _SENSITIVE_KEY_RE.search(str(k)) else scrub_secrets_obj(v, _depth=_depth + 1)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [scrub_secrets_obj(item, _depth=_depth + 1) for item in value]
-    if isinstance(value, str):
-        return scrub_dsn(value)
-    return value
+    return scrub_dsn(value) if isinstance(value, str) else value
 
 
 def load_dsn_file(path: str | Path) -> str:
     """Load a PostgreSQL/SQLite DSN from a regular file without leaking its contents on failure."""
-    p = Path(path)
-    if not p.is_file():
+    if not (p := Path(path)).is_file():
         raise FileNotFoundError(f"workflow_dsn_file_missing:{p.name}")
-    raw = p.read_text(encoding="utf-8").strip()
-    if not raw:
+    if not (raw := p.read_text(encoding="utf-8").strip()):
         raise ValueError(f"workflow_dsn_file_empty:{p.name}")
     return raw
 
@@ -403,54 +416,30 @@ def launch_service_dbos(
     if not resolved_dsn:
         raise ValueError("workflow_dsn_required")
     validated_schema = validate_schema_name(schema)
-    cfg: DBOSConfig = {
-        "name": service_name,
-        "system_database_url": resolved_dsn,
-        "dbos_system_schema": validated_schema,
-        "application_version": app_version,
-        "executor_id": executor_id,
-        "serializer": DBOSPortableJSONSerializer(),
-        "enable_otlp": False,
-        "use_listen_notify": use_listen_notify,
-        "run_migrations": run_migrations,
-    }
-    DBOS(config=cfg)
+    DBOS(config={
+        "name": service_name, "system_database_url": resolved_dsn, "dbos_system_schema": validated_schema,
+        "application_version": app_version, "executor_id": executor_id, "serializer": DBOSPortableJSONSerializer(),
+        "enable_otlp": False, "use_listen_notify": use_listen_notify, "run_migrations": run_migrations,
+    })
     DBOS.launch()
     return DBOSRuntime(service_name=service_name, schema=validated_schema, app_version=app_version)
 
 
 def make_queue(
-    name: str,
-    *,
-    partition_concurrency: int | None = 1,
-    global_concurrency: int | None = None,
-    polling_interval_sec: float = 0.5,
+    name: str, *, partition_concurrency: int | None = 1, global_concurrency: int | None = None, polling_interval_sec: float = 0.5,
 ) -> Queue:
     """Register (or update) a durable DBOS queue after DBOS.launch()."""
-    return DBOS.register_queue(
-        name,
-        global_concurrency=global_concurrency,
-        partition_concurrency=partition_concurrency,
-        polling_interval_sec=polling_interval_sec,
-    )
+    return DBOS.register_queue(name, global_concurrency=global_concurrency, partition_concurrency=partition_concurrency, polling_interval_sec=polling_interval_sec)
 
 
 def enqueue_partitioned[R](
-    queue: Queue | str,
-    fn: Callable[..., R],
-    *args: Any,
-    partition_key: str,
-    workflow_id: str | None = None,
-    deduplication_id: str | None = None,
-    **kwargs: Any,
+    queue: Queue | str, fn: Callable[..., R], *args: Any, partition_key: str,
+    workflow_id: str | None = None, deduplication_id: str | None = None, **kwargs: Any,
 ) -> WorkflowHandle[R]:
     """Durably enqueue a DBOS workflow onto a partitioned queue with optional workflow & dedup IDs."""
     opts = SetEnqueueOptions(queue_partition_key=partition_key, deduplication_id=deduplication_id)
     qname = queue if isinstance(queue, str) else queue.name
-    if workflow_id:
-        with SetWorkflowID(workflow_id), opts:
-            return DBOS.enqueue_workflow(qname, fn, *args, **kwargs)
-    with opts:
+    with (SetWorkflowID(workflow_id) if workflow_id else contextlib.nullcontext()), opts:
         return DBOS.enqueue_workflow(qname, fn, *args, **kwargs)
 
 
@@ -468,7 +457,4 @@ def send_signal(
     idempotency_key: str | None = None,
 ) -> None:
     """Send a durable signal message to a waiting DBOS workflow."""
-    if client is not None:
-        client.send(workflow_id, payload, topic=topic, idempotency_key=idempotency_key)
-    else:
-        DBOS.send(workflow_id, payload, topic=topic, idempotency_key=idempotency_key)
+    (client or DBOS).send(workflow_id, payload, topic=topic, idempotency_key=idempotency_key)

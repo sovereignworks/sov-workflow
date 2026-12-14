@@ -1,7 +1,6 @@
 """Durable DBOS sprint runner wrapping sov_qa primitives in isolated PG17 schema wf_qa."""
 from __future__ import annotations
 
-import argparse
 import importlib
 import inspect
 import json
@@ -17,6 +16,7 @@ from dbos import DBOS
 from .runtime import (
     apply_execution_binding,
     build_qa_runtime_kwargs,
+    build_sprint_autonomy_from_agile,
     bump_phase,
     collect_stage_usage,
     consume_repair_budget_in_agile,
@@ -48,10 +48,11 @@ _QA_CTX_DEFAULTS: dict[str, Any] = {
     "max_story_attempts": 2, "require_bwrap": True, "author_fn": None, "review_fn": None,
     "ship_fn": None, "oracle_fn": None, "verify_checks_fn": None, "prior_delivery_fn": None,
     "recover_pr_fn": None, "select_sprint_fn": None, "rebase_fn": None, "classify_oracle_fn": None,
-    "github_actions_app_id": 15368, "review_check_name": "sovworks-review",
+    "replay_plan_fn": None, "github_actions_app_id": 15368, "review_check_name": "sovworks-review",
     "builder_github_token_file": None, "reviewer_github_token_file": None,
     "token_loader": None, "gh_client_factory": None, "program_code": "",
     "execution_mode": "autonomous_sprint", "stop_before_merge": False,
+    "enable_phase3_recovery": False,
 }
 
 
@@ -128,14 +129,14 @@ def step_transition_story(story_id: str, new_status: str) -> dict[str, Any]:
 def step_author_story(
     story: dict[str, Any], pr_number: int | None, feedback: str, decision_brief: str = "",
     base_branch: str = "main", parent_commit_sha: str = "", branch_name: str = "", require_red_green: bool = False,
+    max_rounds: int | None = None,
 ) -> dict[str, Any]:
     ctx = _require_ctx()
     extra: dict[str, Any] = {
         k: v for k, v in (
             ("base_branch", base_branch if base_branch and base_branch != "main" else ""),
-            ("parent_commit_sha", parent_commit_sha),
-            ("branch_name", branch_name),
-            ("require_red_green", True if require_red_green else None),
+            ("parent_commit_sha", parent_commit_sha), ("branch_name", branch_name),
+            ("require_red_green", True if require_red_green else None), ("max_rounds", max_rounds),
         ) if v
     }
     if any(not _supports_kw(ctx.author_fn, k) for k in extra):
@@ -167,6 +168,18 @@ def step_consume_repair_budget(story_id: str, kind: str, detail: str, max_attemp
 
 
 @DBOS.step()
+def step_replay_pinned_checks(checks: list[dict[str, Any]]) -> dict[str, Any]:
+    ctx = _require_ctx()
+    fn = ctx.replay_plan_fn or getattr(importlib.import_module("sov_qa.oracle"), "replay_qa_plan", None)
+    return {"ok": False, "reason": "replay_helper_unavailable"} if (fn is None or not ctx.uat_url) else dict(fn({"checks": checks}, ctx.uat_url, uat_auth=ctx.uat_auth))
+
+
+@DBOS.step()
+def step_autonomy_report(sprint_id: str, stories: list[dict[str, Any]]) -> dict[str, Any]:
+    return build_sprint_autonomy_from_agile(_require_ctx().agile, sprint_id, stories)
+
+
+@DBOS.step()
 def step_mirror_sync() -> dict[str, Any]:
     ctx = _require_ctx()
     if not ctx.mirror_sync_cmd:
@@ -179,37 +192,34 @@ def step_mirror_sync() -> dict[str, Any]:
 
 @DBOS.step()
 def step_wait_ci(sha: str) -> dict[str, Any]:
-    ctx, deadline = _require_ctx(), time.monotonic() + _require_ctx().ci_timeout_s
+    deadline = time.monotonic() + (ctx := _require_ctx()).ci_timeout_s
     while time.monotonic() < deadline:
         runs = ctx.gh_builder.list_check_runs(ctx.owner, ctx.short, sha)
         if ctx.verify_checks_fn(runs, required_checks={ctx.ci_check: {ctx.github_actions_app_id}})[0]:
             return {"ok": True, "status": "passed", "detail": "ci_passed"}
-        failed = [c for c in runs if c.get("name") == ctx.ci_check and c.get("app_id") == ctx.github_actions_app_id and c.get("status") == "completed" and c.get("conclusion") != "success"]
-        if failed:
+        if failed := [c for c in runs if c.get("name") == ctx.ci_check and c.get("app_id") == ctx.github_actions_app_id and c.get("status") == "completed" and c.get("conclusion") != "success"]:
             job_id = int(failed[-1].get("id") or 0)
-            log_tail = ctx.gh_builder.get_job_logs(ctx.owner, ctx.short, job_id) if job_id and hasattr(ctx.gh_builder, "get_job_logs") else ""
-            summary = str(failed[-1].get("output_summary") or (failed[-1].get("output") or {}).get("summary") or failed[-1].get("conclusion") or "failed")
-            return {"ok": False, "status": "failed", "detail": f"CI check '{ctx.ci_check}' failed:\n{(log_tail or summary)[-2000:]}"}
+            detail = (ctx.gh_builder.get_job_logs(ctx.owner, ctx.short, job_id) if job_id and hasattr(ctx.gh_builder, "get_job_logs") else "") or str(failed[-1].get("output_summary") or (failed[-1].get("output") or {}).get("summary") or failed[-1].get("conclusion") or "failed")
+            return {"ok": False, "status": "failed", "detail": f"CI check '{ctx.ci_check}' failed:\n{detail[-2000:]}"}
         time.sleep(5.0)
     return {"ok": False, "status": "timeout", "detail": f"ci_timeout: CI check '{ctx.ci_check}' timed out"}
 
 
 @DBOS.step()
 def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
-    ctx, rev, attempts = _require_ctx(), None, 0
-    for idx in (1, 2):
-        attempts = idx
-        rev = dict(
-            ctx.review_fn(
+    ctx, rev = _require_ctx(), {}
+    for attempts in (1, 2):
+        rev = {
+            **ctx.review_fn(
                 repo_slug=ctx.repo_slug, pr_number=pr_number, enrolled=ctx.enrolled, gh=ctx.gh_reviewer,
                 agent=ctx.reviewer_agent, agile=ctx.agile_reviewer, review_id=review_id,
                 reviewer_id=ctx.reviewer_id, ledger_path=ctx.ledger_path,
-            )
-        )
+            ),
+            "review_attempts": attempts,
+        }
         if rev.get("approved") or not rev.get("retryable"):
             break
-    assert rev is not None
-    return {**rev, "review_attempts": attempts}
+    return rev
 
 
 @DBOS.step()
@@ -269,10 +279,6 @@ def step_pause_sprint(sprint_id: str, story_id: str, reason: str) -> dict[str, A
     return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": story_id, "reason": reason}
 
 
-def _bump_phase(tel: dict[str, Any], phase: str, t0: float) -> None:
-    bump_phase(tel, phase, t0, time.monotonic())
-
-
 def _author_step_or_reuse(
     program_code: str, sprint_id: str, story: dict[str, Any], *, sid: str, attempt: int,
     open_pr: dict[str, Any] | None, pr_number: int | None, feedback: str, decision_brief: str,
@@ -283,33 +289,30 @@ def _author_step_or_reuse(
     DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "author", "attempt": attempt})
     t0 = time.monotonic()
     auth = step_author_story(story, pr_number, feedback, decision_brief, base_branch, parent_commit_sha)
-    _bump_phase(tel, "coding", t0)
+    bump_phase(tel, "coding", t0)
     tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
     collect_stage_usage(tel, stage="author", items=auth.get("usage"))
     if not auth.get("ok"):
         return "stop", auth, pr_number, str(auth.get("reason") or "author_failed")
-    raw_pr = auth.get("pr_number")
-    return ("stop", auth, None, "missing_pr_number") if raw_pr is None else (None, auth, int(raw_pr), "")
+    return ("stop", auth, None, "missing_pr_number") if auth.get("pr_number") is None else (None, auth, int(auth["pr_number"]), "")
 
 
 def _verify_and_review_pr(
     program_code: str, sprint_id: str, sid: str, pr_num: int, sha: str, review_id: str | None, tel: dict[str, Any],
 ) -> tuple[str, dict[str, Any] | None, str, dict[str, Any] | None]:
-    sync = step_mirror_sync()
-    if not sync.get("ok"):
+    if not (sync := step_mirror_sync()).get("ok"):
         return "sync_err", None, "mirror_sync_failed", sync
     DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "ci", "pr_number": pr_num})
     t0 = time.monotonic()
     ci = step_wait_ci(sha)
-    _bump_phase(tel, "ci_wait", t0)
+    bump_phase(tel, "ci_wait", t0)
     if not ci.get("ok"):
-        detail = str(ci.get("detail") or "")
-        is_to = ci.get("status") == "timeout" or (not ci.get("status") and detail.lower().startswith("ci_timeout:"))
-        return ("ci_timeout", None, "ci_timeout", ci) if is_to else ("retry", None, detail, None)
+        is_to = ci.get("status") == "timeout" or (not ci.get("status") and str(ci.get("detail") or "").lower().startswith("ci_timeout:"))
+        return ("ci_timeout", None, "ci_timeout", ci) if is_to else ("retry", None, str(ci.get("detail") or ""), None)
     DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "review", "pr_number": pr_num})
     t0 = time.monotonic()
     rev = step_review_pr(pr_num, review_id)
-    _bump_phase(tel, "review", t0)
+    bump_phase(tel, "review", t0)
     tel["model_calls"]["review"] += int(rev.get("review_attempts") or 1)
     collect_stage_usage(tel, stage="review", items=rev.get("seats"))
     return ("approved" if rev.get("approved") else "review_fail"), rev, str(rev.get("reason") or "changes_requested"), None
@@ -368,31 +371,41 @@ def _review_and_ship_repair(
             return {"repair_review": rev, "detail": detail}, f"{prefix}_{outcome}"
     t0 = time.monotonic()
     shipped = step_ship_pr(pr_number, sid, review_id)
-    _bump_phase(tel, "ship", t0)
+    bump_phase(tel, "ship", t0)
     return (shipped, None) if shipped.get("delivered") else (shipped, str(shipped.get("reason") or f"{prefix}_ship_failed"))
 
 
+def _run_repair_author(
+    story: dict[str, Any], *, pr_number: int | None, feedback: str, decision_brief: str,
+    branch: str, require_red_green: bool, tel: dict[str, Any],
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    auth = step_author_story(story, pr_number, feedback, decision_brief, "main", "", branch, require_red_green, 1)
+    bump_phase(tel, "coding", t0)
+    tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
+    return auth
+
+
 def _ship_with_conflict_recovery(
-    program_code: str, sprint_id: str, story: dict[str, Any], *, sid: str, pr_number: int,
+    ctx: QARuntimeContext, program_code: str, sprint_id: str, story: dict[str, Any], *, sid: str, pr_number: int,
     branch: str, review_id: str | None, decision_brief: str, tel: dict[str, Any],
 ) -> tuple[dict[str, Any], bool, str | None]:
     t0 = time.monotonic()
     shipped = step_ship_pr(pr_number, sid, review_id)
-    _bump_phase(tel, "ship", t0)
-    if shipped.get("delivered") or shipped.get("reason") not in ("merge_conflict", "branch_behind"):
+    bump_phase(tel, "ship", t0)
+    if not ctx.enable_phase3_recovery or shipped.get("delivered") or shipped.get("reason") not in ("merge_conflict", "branch_behind"):
         return shipped, False, None
     reb = step_try_clean_rebase(branch, "main")
     if reb.get("ok"):
         new_sha, rev_id = str(reb["rebased_sha"]), None
     else:
-        budget = step_consume_repair_budget(sid, "conflict", str(reb.get("conflict_files") or shipped.get("reason")), 1)
-        if not budget.get("allowed"):
+        if not (budget := step_consume_repair_budget(sid, "conflict", str(reb.get("conflict_files") or shipped.get("reason")), 1)).get("allowed"):
             return {**shipped, "budget": budget}, False, "conflict_repair_exhausted"
-        fb = f"Resolve real merge conflict against origin/main (files: {reb.get('conflict_files') or 'unknown'}) preserving story intent and keeping all tests passing."
-        t1 = time.monotonic()
-        auth = step_author_story(story, pr_number, fb, decision_brief, "main", "", branch)
-        _bump_phase(tel, "coding", t1)
-        tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
+        auth = _run_repair_author(
+            story, pr_number=pr_number,
+            feedback=f"Resolve real merge conflict against origin/main (files: {reb.get('conflict_files') or 'unknown'}) preserving story intent and keeping all tests passing.",
+            decision_brief=decision_brief, branch=branch, require_red_green=False, tel=tel,
+        )
         if not auth.get("ok"):
             return {**shipped, "repair_author": auth}, False, "conflict_repair_failed"
         new_sha, rev_id = str(auth["commit_sha"]), auth.get("review_id")
@@ -400,9 +413,7 @@ def _ship_with_conflict_recovery(
         program_code, sprint_id, sid=sid, pr_number=pr_number, sha=new_sha, review_id=rev_id,
         needs_review=True, prefix="conflict_repair", tel=tel,
     )
-    if err is None:
-        return retried, True, None
-    return {**shipped, **retried}, False, (err if err.startswith("conflict_repair_") else "conflict_repair_exhausted")
+    return (retried, True, None) if err is None else ({**shipped, **retried}, False, err if err.startswith("conflict_repair_") else "conflict_repair_exhausted")
 
 
 def _resolve_oracle_repair_pr(
@@ -411,14 +422,13 @@ def _resolve_oracle_repair_pr(
     rbranch = f"repair/{sid[:12]}-r1"
     if (existing := step_find_open_pr(sid, rbranch)) is not None:
         return int(existing["pr_number"]), str(existing.get("commit_sha") or ""), existing.get("review_id"), not bool(existing.get("merged")), None, None
-    budget = step_consume_repair_budget(sid, "oracle", detail, 1)
-    if not budget.get("allowed"):
+    if not (budget := step_consume_repair_budget(sid, "oracle", detail, 1)).get("allowed"):
         return None, "", None, False, {"budget": budget}, "oracle_repair_exhausted"
-    fb = f"Fix reproduced live Oracle product defect (keep original acceptance case unchanged; add regression test that fails before fix and passes after):\n{detail}"
-    t1 = time.monotonic()
-    auth = step_author_story(story, None, fb, decision_brief, "main", "", rbranch, True)
-    _bump_phase(tel, "coding", t1)
-    tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
+    auth = _run_repair_author(
+        story, pr_number=None,
+        feedback=f"Fix reproduced live Oracle product defect (keep original acceptance case unchanged; add regression test that fails before fix and passes after):\n{detail}",
+        decision_brief=decision_brief, branch=rbranch, require_red_green=True, tel=tel,
+    )
     if not auth.get("ok") or auth.get("pr_number") is None:
         return None, "", None, False, {"repair_author": auth}, "oracle_repair_failed"
     return int(auth["pr_number"]), str(auth["commit_sha"]), auth.get("review_id"), True, None, None
@@ -430,8 +440,21 @@ def _run_timed_oracle(
     t0 = time.monotonic()
     tel["model_calls"]["oracle"] += 1
     res = step_run_oracle(sid, delivery_id, author_family, deferred)
-    _bump_phase(tel, "oracle", t0)
+    bump_phase(tel, "oracle", t0)
     return res
+
+
+def _verify_pinned_and_rerun_oracle(
+    pinned_checks: list[dict[str, Any]], *, sid: str, repaired_sha: str, repaired_del: str | None,
+    author_family: str | None, deferred: list[str], tel: dict[str, Any],
+) -> tuple[dict[str, Any], str | None, str | None, bool, str | None]:
+    pinned_res = step_replay_pinned_checks(pinned_checks)
+    if not pinned_res.get("ok"):
+        return {"ok": True, "passed": False, "repaired_build_sha": repaired_sha, "pinned_replay": pinned_res}, repaired_sha, repaired_del, False, "oracle_pinned_case_still_failing"
+    oracle_2 = _run_timed_oracle(sid, repaired_del, author_family, deferred, tel)
+    oracle_2.update({"repaired_build_sha": repaired_sha, "pinned_replay": pinned_res})
+    passed2 = bool(oracle_2.get("ok") and oracle_2.get("passed"))
+    return oracle_2, repaired_sha, repaired_del, passed2, (None if passed2 else "oracle_repair_exhausted")
 
 
 def _oracle_with_bounded_repair(
@@ -440,14 +463,15 @@ def _oracle_with_bounded_repair(
     deferred: list[str], decision_brief: str, tel: dict[str, Any],
 ) -> tuple[dict[str, Any], str | None, str | None, bool, str | None]:
     oracle_res = _run_timed_oracle(sid, delivery_id, author_family, deferred, tel)
-    if oracle_res.get("ok") and oracle_res.get("passed"):
+    if not ctx.enable_phase3_recovery or (oracle_res.get("ok") and oracle_res.get("passed")):
         return oracle_res, merge_sha, delivery_id, False, None
-    classify = ctx.classify_oracle_fn or getattr(importlib.import_module("sov_qa.quality_gate"), "classify_oracle_failure", None)
-    if classify is None:
+    if (classify := ctx.classify_oracle_fn or getattr(importlib.import_module("sov_qa.quality_gate"), "classify_oracle_failure", None)) is None:
         return oracle_res, merge_sha, delivery_id, False, "oracle_classifier_unavailable"
     cls, eligible, detail = classify(oracle_res)
     if not eligible:
         return oracle_res, merge_sha, delivery_id, False, f"oracle_{cls}"
+    if not (pinned_checks := list(oracle_res.get("failed_checks") or [])):
+        return oracle_res, merge_sha, delivery_id, False, "oracle_not_reproducible_no_pinned_checks"
     rpr, rsha, rev_id, needs_review, extra, err = _resolve_oracle_repair_pr(story, sid=sid, detail=detail, decision_brief=decision_brief, tel=tel)
     if err or rpr is None:
         return {**oracle_res, **(extra or {})}, merge_sha, delivery_id, False, err or "oracle_repair_failed"
@@ -460,10 +484,10 @@ def _oracle_with_bounded_repair(
     repaired_sha, repaired_del = str(rship["merge_sha"]), rship.get("delivery_id")
     if not step_mirror_sync().get("ok"):
         return {**oracle_res, "repaired_build_sha": repaired_sha}, repaired_sha, repaired_del, False, "mirror_sync_failed"
-    oracle_2 = _run_timed_oracle(sid, repaired_del, author_family, deferred, tel)
-    oracle_2["repaired_build_sha"] = repaired_sha
-    passed2 = bool(oracle_2.get("ok") and oracle_2.get("passed"))
-    return oracle_2, repaired_sha, repaired_del, passed2, (None if passed2 else "oracle_repair_exhausted")
+    return _verify_pinned_and_rerun_oracle(
+        pinned_checks, sid=sid, repaired_sha=repaired_sha, repaired_del=repaired_del,
+        author_family=author_family, deferred=deferred, tel=tel,
+    )
 
 
 @DBOS.workflow()
@@ -484,13 +508,18 @@ def run_sprint_workflow(
     processed, tel = [], new_sprint_telemetry(ctx.execution_mode)
     parent_branch, parent_sha = "main", ""
 
+    def _finalize_autonomy() -> dict[str, Any]:
+        rep = step_autonomy_report(sprint_id, stories)
+        tel["human_interventions"] = max(int(tel["human_interventions"]), int(rep.get("assisted_episode_count") or 0))
+        return rep
+
     def _pause(sid: str, reason: str, **extra: Any) -> dict[str, Any]:
         tel["escalations_paused"] += 1
         tel["finished_at"] = utc_now_iso()
         blocker = {"reason": reason, "next_owner": "architect" if ctx.execution_mode == "architect_direct" else "operator"}
         DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "paused", "reason": reason})
         base = step_pause_sprint(sprint_id, sid, reason)
-        return {**base, "blocker": blocker, "processed": processed, "sprint_telemetry": tel, **extra}
+        return {**base, "blocker": blocker, "processed": processed, "sprint_telemetry": tel, "autonomy_report": _finalize_autonomy(), **extra}
 
     for story in stories:
         if story.get("status") in ("verified", "done"):
@@ -498,8 +527,7 @@ def run_sprint_workflow(
         sid, cur_code, recovered_in_story = str(story["id"]), _story_code(story.get("title")), False
         DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "code": cur_code, "stage": "lint"})
         try:
-            lint = step_lint_story(sid)
-            if not lint.get("ok"):
+            if not (lint := step_lint_story(sid)).get("ok"):
                 return _pause(sid, "story_lint_failed", lint=lint)
             prior = step_check_prior_delivery(sid) if story.get("status") == "in_review" else None
             prior_brief = step_load_prior_brief(completed_story_ids) if (ctx.execution_mode == "architect_direct" and completed_story_ids) else ""
@@ -508,10 +536,12 @@ def run_sprint_workflow(
 
             if prior is not None:
                 merge_sha, delivery_id, author_family, recovered_in_story = prior["merge_sha"], prior["delivery_id"], prior["author_family"], True
+                story["merged"] = True
+                tel["outcomes"]["integrated"] += 1
             else:
                 if story.get("status") == "backlog":
                     step_transition_story(sid, "ready")
-                    story = {**story, "status": "ready"}
+                    story["status"] = "ready"
                 open_pr = step_find_open_pr(sid) if story.get("status") == "in_review" else None
                 auth, rev, pr_number, last_fail_reason, aux_err, recovered_in_story = _author_and_review_story(
                     program_code, sprint_id, story, sid=sid, open_pr=open_pr, max_story_attempts=max_story_attempts,
@@ -525,9 +555,11 @@ def run_sprint_workflow(
                     if pr_number is not None:
                         step_label_pr_needs_mark(pr_number)
                     return _pause(sid, last_fail_reason, pr_number=pr_number, author=auth, review=rev)
+                story["approved"] = True
                 tel["outcomes"]["reviewed"] += 1
                 if effective_stop:
                     parent_branch, parent_sha = str(auth.get("branch") or f"story/{sid[:12]}"), str(auth.get("commit_sha") or "")
+                    story["stopped_before_merge"] = True
                     completed_story_ids.append(sid)
                     tel["autonomous_completions"] += 1
                     tel["auto_recovered_failures"] += int(recovered_in_story)
@@ -541,7 +573,7 @@ def run_sprint_workflow(
                     continue
                 DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "ship", "pr_number": pr_number})
                 shipped, conf_rec, conf_err = _ship_with_conflict_recovery(
-                    program_code, sprint_id, story, sid=sid, pr_number=pr_number,
+                    ctx, program_code, sprint_id, story, sid=sid, pr_number=pr_number,
                     branch=str(auth.get("branch") or f"story/{sid[:12]}"), review_id=auth.get("review_id"),
                     decision_brief=prior_brief, tel=tel,
                 )
@@ -549,10 +581,10 @@ def run_sprint_workflow(
                 if conf_err or not shipped.get("delivered"):
                     return _pause(sid, conf_err or str(shipped.get("reason") or "ship_failed"), ship=shipped)
                 merge_sha, delivery_id, author_family = shipped["merge_sha"], shipped.get("delivery_id"), rev.get("author_family")
+                story["merged"] = True
                 tel["outcomes"]["integrated"] += 1
 
-            sync = step_mirror_sync()
-            if not sync.get("ok"):
+            if not (sync := step_mirror_sync()).get("ok"):
                 return _pause(sid, "mirror_sync_failed", pr_number=pr_number, detail=sync.get("detail"))
             if not has_uat:
                 return _pause(sid, "verification_incomplete_no_uat_url", pr_number=pr_number, merge_sha=merge_sha, delivery_id=delivery_id)
@@ -567,9 +599,9 @@ def run_sprint_workflow(
                 return _pause(sid, orc_err or "oracle_failed", pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
             step_transition_story(sid, "verified")
+            story["status"] = "verified"
             completed_story_ids.append(sid)
-            if cur_code:
-                verified_codes.add(cur_code)
+            verified_codes.update({cur_code} if cur_code else ())
             tel["outcomes"]["acceptance_verified"] += 1
             tel["autonomous_completions"] += 1
             tel["auto_recovered_failures"] += int(recovered_in_story)
@@ -582,19 +614,14 @@ def run_sprint_workflow(
     return {
         "ok": True, "sprint_id": sprint_id, "completed_count": len(processed),
         "stopped_before_merge": effective_stop, "reviewer_agent_isolated": True,
-        "processed": processed, "sprint_telemetry": tel,
+        "processed": processed, "sprint_telemetry": tel, "autonomy_report": _finalize_autonomy(),
     }
-
-
-def _build_runtime_from_args(args: argparse.Namespace) -> QARuntimeContext:
-    return QARuntimeContext(**build_qa_runtime_kwargs(args))
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_qa_args(argv)
     bound_sprint_id = apply_execution_binding(args)
-    ctx = _build_runtime_from_args(args)
-    set_qa_runtime(ctx)
+    set_qa_runtime(ctx := QARuntimeContext(**build_qa_runtime_kwargs(args)))
     db_schema, svc_name, queue_name, app_ver = program_dbos_identity(args.program, args.dbos_schema)
     runtime = launch_service_dbos(svc_name, dsn_file=args.dbos_dsn_file, schema=db_schema, app_version=app_ver)
     make_queue(queue_name, partition_concurrency=1)
@@ -605,8 +632,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"workflow_id": pending.workflow_id, "recovered": True, **res}, indent=2))
                 return 0 if res.get("ok") else 1
 
-        sprints = ctx.agile.rpc("list_sprints", program_code=args.program) or []
-        sprint, sprint_reason = _select_bound_sprint(sprints, bound_sprint_id=bound_sprint_id, select_fn=ctx.select_sprint_fn)
+        sprint, sprint_reason = _select_bound_sprint(ctx.agile.rpc("list_sprints", program_code=args.program) or [], bound_sprint_id=bound_sprint_id, select_fn=ctx.select_sprint_fn)
         if sprint is None:
             is_idle = sprint_reason == "no_active_approved_sprint"
             print(json.dumps({"ok": is_idle, "idle": is_idle, "reason": sprint_reason}))
