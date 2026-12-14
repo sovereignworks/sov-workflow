@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib
 import json
 import os
 import re
+import shlex
 import tempfile
 import time
 from collections.abc import Callable
@@ -36,24 +38,24 @@ def validate_execution_mode(mode: str | None) -> str:
     return val
 
 
+def _check_binding_digest(data: dict[str, Any], path_key: str, sha_key: str, err: str) -> None:
+    raw_p, want = str(data.get(path_key) or "").strip(), str(data.get(sha_key) or "").strip()
+    if raw_p and want and (not (fp := Path(raw_p)).is_file() or hashlib.sha256(fp.read_bytes()).hexdigest() != want):
+        raise ValueError(err)
+
+
 def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, Any]:
     """Load and validate an immutable sov.sprint.binding@1 record written by sov-control."""
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != "sov.sprint.binding@1":
+    if not isinstance(data := json.loads(path.read_text(encoding="utf-8")), dict) or data.get("schema_version") != "sov.sprint.binding@1":
         raise ValueError("invalid_execution_binding_schema")
     if str(data.get("program") or "") != expected_program or not str(data.get("sprint_id") or "").strip():
         raise ValueError(f"execution_binding_program_mismatch:{data.get('program')}!={expected_program}")
-    cpath_raw, want_sha = str(data.get("oracle_contract_path") or "").strip(), str(data.get("oracle_contract_sha256") or "").strip()
-    if cpath_raw and want_sha and (not (cpath := Path(cpath_raw)).is_file() or hashlib.sha256(cpath.read_bytes()).hexdigest() != want_sha):
-        raise ValueError("execution_binding_contract_sha_mismatch")
     if data.get("execution_mode"):
         validate_execution_mode(str(data["execution_mode"]))
-    base_branch = str(data.get("base_branch") or "main").strip()
-    dep_raw, dep_sha = str(data.get("deploy_config_path") or "").strip(), str(data.get("deploy_config_sha256") or "").strip()
-    if base_branch != "main" and (not dep_raw or not dep_sha or not str(data.get("uat_url") or "").strip()):
+    if str(data.get("base_branch") or "main").strip() != "main" and not all(str(data.get(k) or "").strip() for k in ("deploy_config_path", "deploy_config_sha256", "uat_url")):
         raise ValueError("execution_binding_isolated_target_incomplete")
-    if dep_raw and dep_sha and (not (dpath := Path(dep_raw)).is_file() or hashlib.sha256(dpath.read_bytes()).hexdigest() != dep_sha):
-        raise ValueError("execution_binding_deploy_config_sha_mismatch")
+    for k in ("oracle_contract", "deploy_config"):
+        _check_binding_digest(data, f"{k}_path", f"{k}_sha256", f"execution_binding_{'contract' if k == 'oracle_contract' else k}_sha_mismatch")
     return data
 
 
@@ -62,27 +64,18 @@ def apply_execution_binding(args: Any) -> str | None:
     if not args.execution_binding:
         return args.sprint_id
     binding = load_execution_binding(Path(args.execution_binding), expected_program=args.program)
-    bound_base = str(binding.get("base_branch") or "main").strip()
-    cli_base = str(getattr(args, "base_branch", "main") or "main").strip()
-    if cli_base != "main" and cli_base != bound_base:
+    bound_base, cli_base = str(binding.get("base_branch") or "main").strip(), str(getattr(args, "base_branch", "main") or "main").strip()
+    if cli_base not in ("main", bound_base):
         raise ValueError(f"execution_binding_base_branch_mismatch:{cli_base}!={bound_base}")
-    args.base_branch = bound_base
-    if (bound_dep := str(binding.get("deploy_config_path") or "").strip()):
-        cli_dep = str(getattr(args, "deploy_config", None) or "").strip()
-        if cli_dep and str(Path(cli_dep).resolve()) != str(Path(bound_dep).resolve()):
-            raise ValueError("execution_binding_deploy_config_mismatch")
-        args.deploy_config = bound_dep
-    for val, attr in (
-        (binding.get("oracle_contract_path"), "oracle_contract"),
-        (binding.get("execution_mode"), "execution_mode"),
-        (binding.get("uat_url"), "uat_url"),
-    ):
+    bound_dep, cli_dep = str(binding.get("deploy_config_path") or "").strip(), str(getattr(args, "deploy_config", None) or "").strip()
+    if bound_dep and cli_dep and Path(cli_dep).resolve() != Path(bound_dep).resolve():
+        raise ValueError("execution_binding_deploy_config_mismatch")
+    for val, attr in ((bound_base, "base_branch"), (binding.get("deploy_config_path"), "deploy_config"), (binding.get("oracle_contract_path"), "oracle_contract"), (binding.get("execution_mode"), "execution_mode"), (binding.get("uat_url"), "uat_url")):
         if val:
             setattr(args, attr, str(val))
-    if binding.get("stop_before_merge"):
-        args.stop_before_merge = True
-    if binding.get("enable_phase3_recovery"):
-        args.enable_phase3_recovery = True
+    for flag in ("stop_before_merge", "enable_phase3_recovery"):
+        if binding.get(flag):
+            setattr(args, flag, True)
     return str(binding["sprint_id"])
 
 
@@ -163,11 +156,9 @@ def _count_story_outcomes(stories: list[dict[str, Any]], by_sid: dict[str, dict[
     reviewed = integrated = verified = 0
     for s in stories:
         sid, status, stopped = str(s.get("id") or ""), s.get("status"), bool(s.get("stopped_before_merge"))
-        approved_rev = bool(by_sid.get(sid, {}).get("approved_reviews"))
-        reviewed += int(bool(s.get("reviewed") or s.get("approved")) or approved_rev or status in ("verified", "done"))
+        reviewed += int(bool(s.get("reviewed") or s.get("approved") or by_sid.get(sid, {}).get("approved_reviews")) or status in ("verified", "done"))
         if not stopped:
-            has_del = bool(by_sid.get(sid, {}).get("deliveries"))
-            integrated += int(bool(s.get("merged")) or has_del or status in ("verified", "done"))
+            integrated += int(bool(s.get("merged") or by_sid.get(sid, {}).get("deliveries")) or status in ("verified", "done"))
             verified += int(status in ("verified", "done"))
     return {"reviewed": reviewed, "integrated": integrated, "acceptance_verified": verified}
 
@@ -178,9 +169,8 @@ def _dedupe_resumes(resumes: Any) -> list[dict[str, Any]]:
 
 
 def _autonomy_flags(has_episodes: bool, incomplete: bool) -> dict[str, Any]:
-    if has_episodes:
-        return {"is_assisted_sprint": True, "accounting_status": "unknown" if incomplete else "complete", "autonomy_status": "assisted"}
-    return {"is_assisted_sprint": None if incomplete else False, "accounting_status": "unknown" if incomplete else "complete", "autonomy_status": "unknown" if incomplete else "autonomous"}
+    acc = "unknown" if incomplete else "complete"
+    return {"is_assisted_sprint": True, "accounting_status": acc, "autonomy_status": "assisted"} if has_episodes else {"is_assisted_sprint": None if incomplete else False, "accounting_status": acc, "autonomy_status": "unknown" if incomplete else "autonomous"}
 
 
 def compute_sprint_autonomy_report(
@@ -197,8 +187,7 @@ def compute_sprint_autonomy_report(
 ) -> dict[str, Any]:
     """Link pause/repair_pr/delivery/resume by (sprint_id, story_id) into assisted episodes without false positives."""
     story_ids = {str(s["id"]) for s in stories if s.get("id")}
-    by_sid = {sid: {"pauses": [], "repairs": [], "deliveries": [], "resumes": [], "approved_reviews": []} for sid in story_ids}
-    unknown: list[dict[str, Any]] = []
+    by_sid, unknown = {sid: {"pauses": [], "repairs": [], "deliveries": [], "resumes": [], "approved_reviews": []} for sid in story_ids}, []
     ok_reviews = [r for r in reviews if isinstance(r, dict) and str(r.get("status") or "").lower() in ("approved", "merged")]
     for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", _dedupe_resumes(resumes)), ("approved_reviews", ok_reviews)):
         for ev in items:
@@ -206,17 +195,12 @@ def compute_sprint_autonomy_report(
                 by_sid[sid][bucket].append(dict(ev))
             elif bucket == "repairs":
                 unknown.append({**ev, "attribution": "unknown"})
-    episodes = [
-        ep for sid in sorted(story_ids)
-        for ep in _build_story_episodes(sprint_id, sid, by_sid[sid]["pauses"], by_sid[sid]["repairs"], by_sid[sid]["deliveries"], by_sid[sid]["resumes"])
-    ]
+    episodes = [ep for sid in sorted(story_ids) for ep in _build_story_episodes(sprint_id, sid, by_sid[sid]["pauses"], by_sid[sid]["repairs"], by_sid[sid]["deliveries"], by_sid[sid]["resumes"])]
     outcomes = _count_story_outcomes(stories, by_sid)
-    incomplete = bool(accounting_incomplete) or (bool(pauses) and not episodes and outcomes["acceptance_verified"] > 0)
     return {
-        "sprint_id": sprint_id, "outcomes": outcomes,
-        "assisted_episodes": episodes, "assisted_episode_count": len(episodes),
+        "sprint_id": sprint_id, "outcomes": outcomes, "assisted_episodes": episodes, "assisted_episode_count": len(episodes),
         "assisted_story_ids": sorted({ep["story_id"] for ep in episodes}),
-        **_autonomy_flags(bool(episodes), incomplete),
+        **_autonomy_flags(bool(episodes), bool(accounting_incomplete) or (bool(pauses) and not episodes and outcomes["acceptance_verified"] > 0)),
         "unknown_external_prs": unknown, "unknown_external_pr_count": len(unknown),
     }
 
@@ -255,10 +239,9 @@ def program_dbos_identity(program_code: str, schema: str | None = None, queue_pr
     """Derive injective isolated per-program (schema, service_name, queue_name, app_version) for DBOS."""
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", raw := str(program_code or "").strip()):
         raise ValueError(f"invalid_program_code:{program_code!r}")
-    slug, target = raw.lower(), str(schema or "").strip()
     return (
-        validate_schema_name(f"wf_qa_{slug}" if (not target or target == "wf_qa") else target),
-        f"sov-qa-loop-{slug}", f"{queue_prefix}_{slug}", f"sov-qa-{slug}-v1",
+        validate_schema_name(f"wf_qa_{raw.lower()}" if str(schema or "").strip() in ("", "wf_qa") else str(schema).strip()),
+        f"sov-qa-loop-{raw.lower()}", f"{queue_prefix}_{raw.lower()}", f"sov-qa-{raw.lower()}-v1",
     )
 
 
@@ -267,16 +250,18 @@ def refresh_github_clients(ctx: Any) -> None:
     if ctx.token_loader is None or ctx.gh_client_factory is None:
         return
     for path_attr, client_attr in (("builder_github_token_file", "gh_builder"), ("reviewer_github_token_file", "gh_reviewer")):
-        if (tok_file := getattr(ctx, path_attr)) is not None:
-            fresh = ctx.token_loader(tok_file)
-            if fresh != getattr(getattr(ctx, client_attr), "token", None):
-                setattr(ctx, client_attr, ctx.gh_client_factory(fresh))
+        if (tok_file := getattr(ctx, path_attr)) is not None and (fresh := ctx.token_loader(tok_file)) != getattr(getattr(ctx, client_attr), "token", None):
+            setattr(ctx, client_attr, ctx.gh_client_factory(fresh))
+
+
+def _load_isolated_target(qa_http: Any, qa_policy: Any, args: argparse.Namespace) -> tuple[str, dict[str, Any] | None]:
+    base_branch, dep_path = qa_http.validate_branch(str(getattr(args, "base_branch", "main") or "main")), str(getattr(args, "deploy_config", None) or "").strip()
+    if base_branch != "main" and not dep_path:
+        raise ValueError("isolated_base_branch_requires_trusted_deploy_config")
+    return base_branch, (qa_policy.load_deploy_config_file(dep_path, disallow_live_deploy=(base_branch != "main")) if dep_path else None)
 
 
 def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    import importlib
-    import shlex
-
     qa_author, qa_http, qa_loop, qa_oracle, qa_policy, qa_qgate, qa_review, qa_ship = (
         importlib.import_module(f"sov_qa.{m}")
         for m in ("author", "http_util", "loop", "oracle", "policy", "quality_gate", "review", "ship")
@@ -289,11 +274,7 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     agent, agile = qa_http.AgentClient(author_tok, base_url=args.agent_url), qa_http.AgileClient(qa_http.load_token_file(args.agile_token_file), base_url=args.agile_url)
     if args.oracle_contract:
         qa_policy.load_validated_contract(Path(args.oracle_contract))
-    base_branch = qa_http.validate_branch(str(getattr(args, "base_branch", "main") or "main"))
-    dep_path = str(getattr(args, "deploy_config", None) or "").strip()
-    if base_branch != "main" and not dep_path:
-        raise ValueError("isolated_base_branch_requires_trusted_deploy_config")
-    deploy_override = qa_policy.load_deploy_config_file(dep_path, disallow_live_deploy=(base_branch != "main")) if dep_path else None
+    base_branch, deploy_override = _load_isolated_target(qa_http, qa_policy, args)
     return {
         "repo_slug": args.repo, "owner": owner, "short": short, "mirror_dir": Path(args.mirror_dir),
         "push_url": args.push_url, "enrolled": enrolled, "agent": agent,
@@ -325,18 +306,15 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "program_code": str(args.program), "execution_mode": validate_execution_mode(args.execution_mode),
         "stop_before_merge": bool(args.stop_before_merge),
         "enable_phase3_recovery": bool(getattr(args, "enable_phase3_recovery", False)),
-        "base_branch": base_branch,
-        "deploy_config_override": deploy_override,
+        "base_branch": base_branch, "deploy_config_override": deploy_override,
     }
 
 
 def parse_qa_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="sov-workflow-qa")
-    for req_opt in ("--dbos-dsn-file", "--program", "--repo", "--mirror-dir", "--push-url", "--agent-token-file", "--agile-token-file", "--builder-github-token-file", "--reviewer-github-token-file"):
-        parser.add_argument(req_opt, required=True)
-    for opt in ("--reviewer-agent-token-file", "--reviewer-agile-token-file", "--mirror-sync-cmd", "--uat-url", "--uat-auth-file", "--oracle-contract", "--execution-binding", "--sprint-id", "--plan-out", "--ledger-file", "--provenance-dir", "--select-model", "--deploy-config"):
-        parser.add_argument(opt)
     for flag, kw in (
+        *((o, {"required": True}) for o in ("--dbos-dsn-file", "--program", "--repo", "--mirror-dir", "--push-url", "--agent-token-file", "--agile-token-file", "--builder-github-token-file", "--reviewer-github-token-file")),
+        *((o, {}) for o in ("--reviewer-agent-token-file", "--reviewer-agile-token-file", "--mirror-sync-cmd", "--uat-url", "--uat-auth-file", "--oracle-contract", "--execution-binding", "--sprint-id", "--plan-out", "--ledger-file", "--provenance-dir", "--select-model", "--deploy-config")),
         ("--dbos-schema", {"default": "wf_qa"}), ("--enrolled-repos", {"default": "/etc/sovworks/enrolled-repos.json"}),
         ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agile-url", {"default": "http://127.0.0.1:18780"}),
         ("--review-app-id", {"type": int, "required": True}), ("--ci-check", {"default": "test"}),
@@ -356,16 +334,15 @@ def utc_now_iso() -> str:
 def atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tp = Path(tmp)
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tp, path)
+        os.replace(tmp, path)
     except BaseException:
-        tp.unlink(missing_ok=True)
+        Path(tmp).unlink(missing_ok=True)
         raise
 
 
@@ -418,10 +395,8 @@ def scrub_secrets_obj(value: Any, *, _depth: int = 0) -> Any:
 
 def load_dsn_file(path: str | Path) -> str:
     """Load a PostgreSQL/SQLite DSN from a regular file without leaking its contents on failure."""
-    if not (p := Path(path)).is_file():
-        raise FileNotFoundError(f"workflow_dsn_file_missing:{p.name}")
-    if not (raw := p.read_text(encoding="utf-8").strip()):
-        raise ValueError(f"workflow_dsn_file_empty:{p.name}")
+    if not (raw := (p := Path(path)).read_text(encoding="utf-8").strip()) if Path(path).is_file() else False:
+        raise ValueError(f"workflow_dsn_file_empty:{p.name}") if Path(path).is_file() else FileNotFoundError(f"workflow_dsn_file_missing:{Path(path).name}")
     return raw
 
 
@@ -450,12 +425,10 @@ def launch_service_dbos(
     run_migrations: bool = True,
 ) -> DBOSRuntime:
     """Initialize and launch DBOS Transact with portable JSON serialization and isolated schema."""
-    resolved_dsn = (dsn or "").strip() if dsn else (load_dsn_file(dsn_file) if dsn_file else "")
-    if not resolved_dsn:
+    if not (resolved_dsn := (dsn or "").strip() if dsn else (load_dsn_file(dsn_file) if dsn_file else "")):
         raise ValueError("workflow_dsn_required")
-    validated_schema = validate_schema_name(schema)
     DBOS(config={
-        "name": service_name, "system_database_url": resolved_dsn, "dbos_system_schema": validated_schema,
+        "name": service_name, "system_database_url": resolved_dsn, "dbos_system_schema": (validated_schema := validate_schema_name(schema)),
         "application_version": app_version, "executor_id": executor_id, "serializer": DBOSPortableJSONSerializer(),
         "enable_otlp": False, "use_listen_notify": use_listen_notify, "run_migrations": run_migrations,
     })

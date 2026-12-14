@@ -97,34 +97,34 @@ def step_load_prior_brief(story_ids: list[str]) -> str:
 
 
 def _select_bound_sprint(sprints: list[dict[str, Any]], *, bound_sprint_id: str | None = None, select_fn: Any = None) -> tuple[dict[str, Any] | None, str]:
-    fn = select_fn or importlib.import_module("sov_qa.loop").select_active_sprint
-    return fn(sprints, bound_sprint_id=bound_sprint_id)
+    return (select_fn or importlib.import_module("sov_qa.loop").select_active_sprint)(sprints, bound_sprint_id=bound_sprint_id)
 
 
 @DBOS.step()
 def step_check_prior_delivery(story_id: str) -> dict[str, Any] | None:
-    ctx = _require_ctx()
-    return (ctx.prior_delivery_fn or importlib.import_module("sov_qa.loop").already_delivered)(ctx.agile, story_id, f"{ctx.owner}/{ctx.short}")
+    return ((ctx := _require_ctx()).prior_delivery_fn or importlib.import_module("sov_qa.loop").already_delivered)(ctx.agile, story_id, f"{ctx.owner}/{ctx.short}")
 
 
 def _supports_kw(fn: Any, name: str) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in inspect.signature(fn).parameters.values())
 
 
+def _checked_kw(fn: Any, pairs: tuple[tuple[str, Any, bool], ...]) -> dict[str, Any]:
+    if missing := [n for n, _, req in pairs if req and not _supports_kw(fn, n)]:
+        raise RuntimeError(f"phase3_missing_kw:{missing[0]}")
+    return {n: v for n, v, req in pairs if req or (v is not None and _supports_kw(fn, n))}
+
+
 @DBOS.step()
 def step_find_open_pr(story_id: str, branch_name: str = "") -> dict[str, Any] | None:
-    ctx = _require_ctx()
-    fn = ctx.recover_pr_fn or importlib.import_module("sov_qa.loop").recover_story_pr
-    kw: dict[str, Any] = {}
-    if branch_name:
-        if not _supports_kw(fn, "branch_name"):
-            return None
-        kw["branch_name"] = branch_name
-    if ctx.base_branch != "main" or _supports_kw(fn, "base_branch"):
-        if not _supports_kw(fn, "base_branch"):
-            raise RuntimeError("recover_pr_fn_missing_base_branch")
-        kw["base_branch"] = ctx.base_branch
-    return fn(ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id, **kw)
+    ctx, fn = _require_ctx(), _require_ctx().recover_pr_fn or importlib.import_module("sov_qa.loop").recover_story_pr
+    if branch_name and not _supports_kw(fn, "branch_name"):
+        return None
+    return fn(
+        ctx.gh_builder, ctx.agile, ctx.owner, ctx.short, story_id,
+        **({"branch_name": branch_name} if branch_name else {}),
+        **_checked_kw(fn, (("base_branch", ctx.base_branch, ctx.base_branch != "main"),)),
+    )
 
 
 @DBOS.step()
@@ -233,27 +233,16 @@ def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
 @DBOS.step()
 def step_ship_pr(pr_number: int, story_id: str, review_id: str | None) -> dict[str, Any]:
     ctx = _require_ctx()
-    extra: dict[str, Any] = {}
-    if ctx.base_branch != "main" or _supports_kw(ctx.ship_fn, "expected_base_branch"):
-        if not _supports_kw(ctx.ship_fn, "expected_base_branch"):
-            return {"ok": False, "delivered": False, "reason": "ship_fn_missing_expected_base_branch"}
-        extra["expected_base_branch"] = ctx.base_branch
-    if ctx.deploy_config_override is not None:
-        if not _supports_kw(ctx.ship_fn, "deploy_config_override"):
-            return {"ok": False, "delivered": False, "reason": "ship_fn_missing_deploy_config_override"}
-        extra["deploy_config_override"] = ctx.deploy_config_override
+    extra = _checked_kw(ctx.ship_fn, (
+        ("expected_base_branch", ctx.base_branch, ctx.base_branch != "main"),
+        ("deploy_config_override", ctx.deploy_config_override, ctx.deploy_config_override is not None),
+    ))
     return dict(
         ctx.ship_fn(
-            repo_slug=ctx.repo_slug,
-            pr_number=pr_number,
-            enrolled=ctx.enrolled,
-            gh=ctx.gh_builder,
+            repo_slug=ctx.repo_slug, pr_number=pr_number, enrolled=ctx.enrolled, gh=ctx.gh_builder,
             mirror_dir=ctx.mirror_dir,
             required_checks={ctx.ci_check: {ctx.github_actions_app_id}, ctx.review_check_name: {ctx.review_app_id}},
-            agile=ctx.agile_reviewer,
-            story_id=story_id,
-            review_id=review_id,
-            provenance_dir=ctx.provenance_dir,
+            agile=ctx.agile_reviewer, story_id=story_id, review_id=review_id, provenance_dir=ctx.provenance_dir,
             **extra,
         )
     )
@@ -267,34 +256,20 @@ def step_run_oracle(
     deferred_story_codes: list[str],
 ) -> dict[str, Any]:
     ctx = _require_ctx()
-    extra: dict[str, Any] = {}
-    if ctx.base_branch != "main" or _supports_kw(ctx.oracle_fn, "base_branch"):
-        if not _supports_kw(ctx.oracle_fn, "base_branch"):
-            return {"ok": False, "passed": False, "reason": "oracle_fn_missing_base_branch"}
-        extra["base_branch"] = ctx.base_branch
+    extra = _checked_kw(ctx.oracle_fn, (("base_branch", ctx.base_branch, ctx.base_branch != "main"),))
     return dict(
         ctx.oracle_fn(
-            repo_slug=ctx.repo_slug,
-            uat_url=ctx.uat_url,
-            enrolled=ctx.enrolled,
-            agent=ctx.reviewer_agent,
-            agile=ctx.agile_reviewer,
-            story_id=story_id,
-            delivery_id=delivery_id,
-            author_family=author_family,
-            plan_out=ctx.plan_out,
-            uat_auth=ctx.uat_auth,
-            oracle_contract_path=ctx.oracle_contract_path,
-            deferred_story_codes=set(deferred_story_codes) or None,
-            **extra,
+            repo_slug=ctx.repo_slug, uat_url=ctx.uat_url, enrolled=ctx.enrolled, agent=ctx.reviewer_agent,
+            agile=ctx.agile_reviewer, story_id=story_id, delivery_id=delivery_id, author_family=author_family,
+            plan_out=ctx.plan_out, uat_auth=ctx.uat_auth, oracle_contract_path=ctx.oracle_contract_path,
+            deferred_story_codes=set(deferred_story_codes) or None, **extra,
         )
     )
 
 
 @DBOS.step()
 def step_label_pr_needs_mark(pr_number: int) -> None:
-    ctx = _require_ctx()
-    ctx.gh_builder.add_labels(ctx.owner, ctx.short, pr_number, ["needs-mark"])
+    (ctx := _require_ctx()).gh_builder.add_labels(ctx.owner, ctx.short, pr_number, ["needs-mark"])
 
 
 @DBOS.step()
