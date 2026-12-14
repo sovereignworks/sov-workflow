@@ -112,7 +112,7 @@ def _supports_kw(fn: Any, name: str) -> bool:
 def _checked_kw(fn: Any, pairs: tuple[tuple[str, Any, bool], ...]) -> dict[str, Any]:
     if missing := [n for n, _, req in pairs if req and not _supports_kw(fn, n)]:
         raise RuntimeError(f"phase3_missing_kw:{missing[0]}")
-    return {n: v for n, v, req in pairs if req or (v is not None and _supports_kw(fn, n))}
+    return {n: v for n, v, req in pairs if req}
 
 
 @DBOS.step()
