@@ -67,6 +67,13 @@ class IsolatedTrialWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "execution_binding_deploy_config_sha_mismatch"):
                 load_execution_binding(bpath, expected_program="CANARY")
 
+            # Expired binding -> fail closed BEFORE any workflow/DBOS side effects!
+            binding_exp = {**binding, "expires_at": "2020-01-01T00:00:00+00:00"}
+            bexp = td / "expired.json"
+            bexp.write_text(json.dumps(binding_exp), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "execution_binding_expired"):
+                load_execution_binding(bexp, expected_program="CANARY")
+
     def test_workflow_threads_isolated_base_and_deploy_override_through_scenarios_a_and_b(self) -> None:
         trial_branch = "trial/recovery-20261214"
         trusted_dep = {"environment": "disp", "deploy_cmd": ["/bin/true"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0}

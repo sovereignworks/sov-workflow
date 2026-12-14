@@ -38,10 +38,13 @@ def validate_execution_mode(mode: str | None) -> str:
     return val
 
 
-def _check_binding_digest(data: dict[str, Any], path_key: str, sha_key: str, err: str) -> None:
-    raw_p, want = str(data.get(path_key) or "").strip(), str(data.get(sha_key) or "").strip()
-    if raw_p and want and (not (fp := Path(raw_p)).is_file() or hashlib.sha256(fp.read_bytes()).hexdigest() != want):
-        raise ValueError(err)
+def _check_binding_digests(data: dict[str, Any]) -> None:
+    if (exp_raw := str(data.get("expires_at") or "").strip()) and datetime.fromisoformat(exp_raw) <= datetime.now(UTC):
+        raise ValueError("execution_binding_expired")
+    for k, err in (("oracle_contract", "execution_binding_contract_sha_mismatch"), ("deploy_config", "execution_binding_deploy_config_sha_mismatch")):
+        raw_p, want = str(data.get(f"{k}_path") or "").strip(), str(data.get(f"{k}_sha256") or "").strip()
+        if raw_p and want and (not (fp := Path(raw_p)).is_file() or hashlib.sha256(fp.read_bytes()).hexdigest() != want):
+            raise ValueError(err)
 
 
 def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, Any]:
@@ -54,8 +57,7 @@ def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, An
         validate_execution_mode(str(data["execution_mode"]))
     if str(data.get("base_branch") or "main").strip() != "main" and not all(str(data.get(k) or "").strip() for k in ("deploy_config_path", "deploy_config_sha256", "uat_url")):
         raise ValueError("execution_binding_isolated_target_incomplete")
-    for k in ("oracle_contract", "deploy_config"):
-        _check_binding_digest(data, f"{k}_path", f"{k}_sha256", f"execution_binding_{'contract' if k == 'oracle_contract' else k}_sha_mismatch")
+    _check_binding_digests(data)
     return data
 
 
@@ -388,9 +390,7 @@ def scrub_secrets_obj(value: Any, *, _depth: int = 0) -> Any:
         return "<truncated>"
     if isinstance(value, dict):
         return {str(k): ("<redacted>" if _SENSITIVE_KEY_RE.search(str(k)) else scrub_secrets_obj(v, _depth=_depth + 1)) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [scrub_secrets_obj(item, _depth=_depth + 1) for item in value]
-    return scrub_dsn(value) if isinstance(value, str) else value
+    return [scrub_secrets_obj(i, _depth=_depth + 1) for i in value] if isinstance(value, (list, tuple)) else (scrub_dsn(value) if isinstance(value, str) else value)
 
 
 def load_dsn_file(path: str | Path) -> str:
