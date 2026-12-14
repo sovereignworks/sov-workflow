@@ -21,11 +21,8 @@ _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 
 def resolve_repos_root(explicit: str | Path | None = None) -> Path:
-    if explicit:
-        return Path(explicit).expanduser().resolve()
-    env_root = os.environ.get("SOV_REPOS_ROOT", "").strip()
-    if env_root:
-        return Path(env_root).expanduser().resolve()
+    if explicit or (env_root := os.environ.get("SOV_REPOS_ROOT", "").strip()):
+        return Path(explicit or env_root).expanduser().resolve()
     return Path(__file__).resolve().parents[2]
 
 
@@ -71,22 +68,16 @@ def _wait_http_ok(url: str, *, timeout_s: float = 20.0, headers: dict[str, str] 
 
 
 def _init_local_bare_repo(mirrors_dir: Path, name: str = "exam-canary") -> Path:
-    work = mirrors_dir / f"_seed_{name}"
-    bare = mirrors_dir / f"{name}.git"
+    work, bare = mirrors_dir / f"_seed_{name}", mirrors_dir / f"{name}.git"
     work.mkdir(parents=True, exist_ok=True)
     env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Exam Harness",
-        "GIT_AUTHOR_EMAIL": "exam@localhost",
-        "GIT_COMMITTER_NAME": "Exam Harness",
-        "GIT_COMMITTER_EMAIL": "exam@localhost",
+        **os.environ, "GIT_AUTHOR_NAME": "Exam Harness", "GIT_AUTHOR_EMAIL": "exam@localhost",
+        "GIT_COMMITTER_NAME": "Exam Harness", "GIT_COMMITTER_EMAIL": "exam@localhost",
     }
     (work / "README.md").write_text("# Exam Canary\nDisposable throwaway repo.\n", encoding="utf-8")
     (work / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True, env=env)
-    subprocess.run(["git", "add", "."], cwd=work, check=True, env=env)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=work, check=True, env=env)
-    subprocess.run(["git", "clone", "-q", "--bare", str(work), str(bare)], check=True, env=env)
+    for args, cwd in ((["git", "init", "-q", "-b", "main"], work), (["git", "add", "."], work), (["git", "commit", "-q", "-m", "init"], work), (["git", "clone", "-q", "--bare", str(work), str(bare)], None)):
+        subprocess.run(args, cwd=cwd, check=True, env=env)
     shutil.rmtree(work, ignore_errors=True)
     return bare
 
@@ -114,24 +105,14 @@ class ExamSandbox:
     """Isolated throwaway sov-agent + sov-shell stack with guaranteed teardown."""
 
     def __init__(
-        self,
-        *,
-        repos_root: str | Path | None = None,
-        start_shell: bool = True,
-        prefix: str = "sov-exam-",
+        self, *, repos_root: str | Path | None = None, start_shell: bool = True, prefix: str = "sov-exam-",
     ) -> None:
-        self.repos_root = resolve_repos_root(repos_root)
-        self.start_shell = start_shell
-        self.prefix = prefix
-        self.root: Path | None = None
-        self.procs: list[subprocess.Popen[Any]] = []
-        self.manifest: dict[str, Any] = {}
+        self.repos_root, self.start_shell, self.prefix = resolve_repos_root(repos_root), start_shell, prefix
+        self.root, self.procs, self.manifest = None, [], {}
 
     def _prepare_mock_bins(self, bin_dir: Path) -> tuple[Path, Path]:
         bin_dir.mkdir(parents=True, exist_ok=True)
-        src = _ASSETS_DIR / "exam_mock_cli.py"
-        codex_bin = bin_dir / "mock-codex"
-        grok_bin = bin_dir / "mock-grok"
+        src, codex_bin, grok_bin = _ASSETS_DIR / "exam_mock_cli.py", bin_dir / "mock-codex", bin_dir / "mock-grok"
         for dst in (codex_bin, grok_bin):
             shutil.copy2(src, dst)
             os.chmod(dst, 0o755)

@@ -186,28 +186,23 @@ def run_exam(
     stage_errors, grounded_findings, verified_pocs, raw_pocs = [], [], [], []
     ws_repos = [{"repo": r, "ref": "main"} for r in repos]
 
-    if mode in ("static", "full"):
-        s1_call = submit(agent_url, tok, {
-            "prompt": build_static_prompt(repos), "select": select, "workspace_repos": ws_repos,
+    def _run_stage(stage: str, prompt: str, req_key: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        call = submit(agent_url, tok, {
+            "prompt": prompt, "select": select, "workspace_repos": ws_repos,
             "writable_workspace": False, "wait_s": 55.0, "deadline_s": deadline_s,
         }, poll_timeout_s=deadline_s + 30.0)
-        stage1_meta = _meta_from_call(s1_call)
-        s1_parsed = extract_json_payload(str(s1_call.get("answer") or ""))
-        if err1 := _stage_error("stage1", s1_call, s1_parsed, "findings"):
-            stage_errors.append(err1)
-        grounded_findings = verify_grounding(_extract_dict_list(s1_parsed, "findings"), root)
+        parsed = extract_json_payload(str(call.get("answer") or ""))
+        if err := _stage_error(stage, call, parsed, req_key):
+            stage_errors.append(err)
+        return _meta_from_call(call), _extract_dict_list(parsed, req_key)
+
+    if mode in ("static", "full"):
+        stage1_meta, raw_findings = _run_stage("stage1", build_static_prompt(repos), "findings")
+        grounded_findings = verify_grounding(raw_findings, root)
 
     if mode in ("live", "full"):
         with sandbox_factory(repos_root=root, start_shell=True) as live_manifest:
-            s2_call = submit(agent_url, tok, {
-                "prompt": build_live_prompt(live_manifest, grounded_findings), "select": select,
-                "workspace_repos": ws_repos, "writable_workspace": False, "wait_s": 55.0, "deadline_s": deadline_s,
-            }, poll_timeout_s=deadline_s + 30.0)
-            stage2_meta = _meta_from_call(s2_call)
-            s2_parsed = extract_json_payload(str(s2_call.get("answer") or ""))
-            if err2 := _stage_error("stage2", s2_call, s2_parsed, "pocs"):
-                stage_errors.append(err2)
-            raw_pocs = _extract_dict_list(s2_parsed, "pocs")
+            stage2_meta, raw_pocs = _run_stage("stage2", build_live_prompt(live_manifest, grounded_findings), "pocs")
 
         if raw_pocs:
             with sandbox_factory(repos_root=root, start_shell=True) as verify_manifest:
