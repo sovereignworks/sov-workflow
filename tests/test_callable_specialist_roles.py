@@ -134,32 +134,52 @@ class FakeBrokerDBOSProofTest(unittest.TestCase):
             )
         self.assertEqual(calls, [])
 
-    def test_continuation_blocks_unrelated_principal_and_allows_owner_principal(self) -> None:
-        seen_resume: list[str | None] = []
+    def test_continuation_blocks_unrelated_principal_and_allows_portable_cross_alias_followup(self) -> None:
+        seen_calls: list[dict[str, Any]] = []
 
         def fake_broker(req: dict[str, Any]) -> dict[str, Any]:
-            seen_resume.append(req.get("resume_session_id"))
-            return {"state": "done", "call_id": f"c_{len(seen_resume)}", "session_id": "sess_owner_777", "answer": "ok"}
+            seen_calls.append(req)
+            # Explicitly return NO provider session_id to prove follow-up never depends on provider session storage
+            return {
+                "state": "done",
+                "call_id": f"c_{len(seen_calls)}",
+                "answer": f"Turn {len(seen_calls)} via {req['selected_alias']}",
+                "evidence": [{"ref": "T-CI", "turn": len(seen_calls)}],
+            }
 
         configure_specialist_caller(fake_broker)
-        first = invoke_specialist_role(caller="alice_po", role_id="code_auditor", request_id="turn-1", task="Step 1")
-        self.assertEqual(seen_resume, [None])
+        first = invoke_specialist_role(
+            caller="alice_po", role_id="code_auditor", request_id="turn-1",
+            task="Step 1", requested_alias="review_standard",
+        )
+        self.assertEqual(seen_calls[0]["selected_alias"], "review_standard")
+        self.assertIsNone(seen_calls[0]["portable_prior"])
 
-        # Negative test 3: unrelated principal attempting continuation -> denied before broker
+        # Negative test: unapproved alias rejected before broker
+        with self.assertRaisesRegex(PermissionError, "disallowed_specialist_alias:author_code"):
+            invoke_specialist_role(
+                caller="alice_po", role_id="code_auditor", request_id="turn-bad-alias",
+                task="Try unapproved alias", requested_alias="author_code",
+            )
+
+        # Negative test: unrelated principal attempting continuation -> denied before broker
         with self.assertRaisesRegex(PermissionError, "continuation_principal_mismatch"):
             invoke_specialist_role(
                 caller="bob_other", role_id="code_auditor", request_id="turn-2",
                 task="Hijack turn", continue_workflow_id=first["workflow_id"],
             )
-        self.assertEqual(len(seen_resume), 1)
+        self.assertEqual(len(seen_calls), 1)
 
-        # Same principal + same role succeeds and receives prior session_id
+        # Same principal + same role succeeds across a DIFFERENT approved alias with portable DBOS context (no session storage)
         second = invoke_specialist_role(
             caller="alice_po", role_id="code_auditor", request_id="turn-2",
-            task="Step 2", continue_workflow_id=first["workflow_id"],
+            task="Step 2", requested_alias="review_verify", continue_workflow_id=first["workflow_id"],
         )
         self.assertTrue(second["ok"])
-        self.assertEqual(seen_resume, [None, "sess_owner_777"])
+        self.assertEqual(seen_calls[1]["selected_alias"], "review_verify")
+        self.assertEqual(seen_calls[1]["portable_prior"]["prior_workflow_id"], first["workflow_id"])
+        self.assertEqual(seen_calls[1]["portable_prior"]["prior_alias"], "review_standard")
+        self.assertIn("PORTABLE_PRIOR_CONTEXT", seen_calls[1]["prompt"])
 
         # Policy change before continuation -> policy_changed_before_continuation (0 extra broker calls)
         changed = {**READ_ONLY_SPECIALIST_ROLES, "code_auditor": replace(READ_ONLY_SPECIALIST_ROLES["code_auditor"], max_timeout_s=90.0)}
@@ -168,7 +188,7 @@ class FakeBrokerDBOSProofTest(unittest.TestCase):
                 caller="alice_po", role_id="code_auditor", request_id="turn-3",
                 task="Step 3 under changed policy", continue_workflow_id=first["workflow_id"], roles=changed,
             )
-        self.assertEqual(len(seen_resume), 2)
+        self.assertEqual(len(seen_calls), 2)
 
     def test_ambiguous_in_doubt_completion_replays_without_second_broker_call_across_restart(self) -> None:
         broker_calls = 0

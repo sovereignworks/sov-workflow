@@ -23,7 +23,8 @@ _host_adapter_enforces_tool_subset: bool = False
 @dataclass(frozen=True)
 class SpecialistRoleSpec:
     role_id: str
-    select: tuple[tuple[str, str], ...]
+    skill_version: str
+    allowed_aliases: tuple[str, ...]
     execution_mode: str
     allowed_tools: tuple[str, ...]
     max_timeout_s: float
@@ -31,6 +32,8 @@ class SpecialistRoleSpec:
     policy_rules: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        if not self.skill_version or not self.allowed_aliases:
+            raise ValueError(f"invalid_specialist_role_meta:{self.role_id}")
         if self.execution_mode not in _EXECUTION_MODES:
             raise ValueError(f"invalid_execution_mode:{self.execution_mode}")
         if self.execution_mode == "tool_free" and self.allowed_tools:
@@ -48,7 +51,8 @@ class SpecialistRoleSpec:
     def policy_digest(self) -> str:
         blob = {
             "role_id": self.role_id,
-            "select": list(self.select),
+            "skill_version": self.skill_version,
+            "allowed_aliases": list(self.allowed_aliases),
             "execution_mode": self.execution_mode,
             "allowed_tools": list(self.allowed_tools),
             "max_timeout_s": self.max_timeout_s,
@@ -61,7 +65,8 @@ class SpecialistRoleSpec:
 READ_ONLY_SPECIALIST_ROLES: dict[str, SpecialistRoleSpec] = {
     "code_auditor": SpecialistRoleSpec(
         role_id="code_auditor",
-        select=(("alias", "review_standard"),),
+        skill_version="code_auditor@1",
+        allowed_aliases=("review_standard", "review_verify"),
         execution_mode="tool_free",
         allowed_tools=(),
         max_timeout_s=300.0,
@@ -70,7 +75,8 @@ READ_ONLY_SPECIALIST_ROLES: dict[str, SpecialistRoleSpec] = {
     ),
     "architecture_reviewer": SpecialistRoleSpec(
         role_id="architecture_reviewer",
-        select=(("alias", "blueprint_architect"),),
+        skill_version="architecture_reviewer@1",
+        allowed_aliases=("blueprint_architect", "review_standard"),
         execution_mode="enforced_subset",
         allowed_tools=("read_file", "grep_search", "list_dir"),
         max_timeout_s=300.0,
@@ -108,15 +114,8 @@ def _validate_one_evidence(raw: Any) -> dict[str, str]:
     return {**entry, "revision": rev} if rev else entry
 
 
-def _validate_evidence_bundle(items: tuple[dict[str, Any], ...] | list[dict[str, Any]]) -> list[dict[str, str]]:
-    return [_validate_one_evidence(raw) for raw in items]
-
-
 def _validate_tools(
-    spec: SpecialistRoleSpec,
-    requested_tools: tuple[str, ...] | list[str] | None,
-    *,
-    adapter_enforces_tool_subset: bool,
+    spec: SpecialistRoleSpec, requested_tools: tuple[str, ...] | list[str] | None, *, adapter_enforces_tool_subset: bool,
 ) -> tuple[str, ...]:
     rules = dict(spec.policy_rules)
     if spec.execution_mode == "tool_free":
@@ -134,6 +133,27 @@ def _validate_tools(
     return tuple(dict.fromkeys(tools))
 
 
+def _resolve_alias(spec: SpecialistRoleSpec, requested_alias: str | None) -> str:
+    chosen = spec.allowed_aliases[0] if not requested_alias else str(requested_alias).strip()
+    if chosen not in spec.allowed_aliases:
+        raise PermissionError(f"disallowed_specialist_alias:{chosen}")
+    return chosen
+
+
+def _build_prompt(spec: SpecialistRoleSpec, bundle: list[dict[str, str]], task: str, portable_prior: dict[str, Any] | None) -> str:
+    ev_text = "\n".join(
+        f"--- {e['path']} (rev={e.get('revision', 'pinned')}, sha256={e['sha256'][:12]}) ---\n{e['content']}"
+        for e in bundle
+    )
+    prior_block = "" if not portable_prior else f"\n\nPORTABLE_PRIOR_CONTEXT:\n{json.dumps(portable_prior, sort_keys=True)}"
+    return (
+        f"ROLE: {spec.role_id} ({spec.skill_version}, READ-ONLY, MODE={spec.execution_mode})\n"
+        f"INSTRUCTIONS: {spec.skill_instructions}\n\n"
+        f"HOST_VALIDATED_EVIDENCE:\n{ev_text or '(none)'}{prior_block}\n\n"
+        f"TASK:\n{task}"
+    )
+
+
 def build_specialist_request(
     *,
     caller: str,
@@ -142,12 +162,14 @@ def build_specialist_request(
     task: str,
     host_evidence: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
     requested_tools: tuple[str, ...] | list[str] | None = None,
+    requested_alias: str | None = None,
     adapter_enforces_tool_subset: bool = False,
     timeout_s: float | None = None,
     continue_workflow_id: str | None = None,
+    portable_prior: dict[str, Any] | None = None,
     roles: dict[str, SpecialistRoleSpec] | None = None,
 ) -> dict[str, Any]:
-    """Validate and freeze a bounded, read-only specialist broker request with policy digest."""
+    """Validate and freeze a bounded, read-only specialist broker request with policy & skill digests."""
     catalog = READ_ONLY_SPECIALIST_ROLES if roles is None else roles
     clean_role = str(role_id or "").strip()
     if clean_role not in catalog:
@@ -160,48 +182,55 @@ def build_specialist_request(
     if not clean_task:
         raise ValueError("empty_specialist_task")
     tools = _validate_tools(spec, requested_tools, adapter_enforces_tool_subset=adapter_enforces_tool_subset)
-    bundle = _validate_evidence_bundle(host_evidence)
+    alias = _resolve_alias(spec, requested_alias)
+    bundle = [_validate_one_evidence(raw) for raw in host_evidence]
     bound_timeout = spec.max_timeout_s if timeout_s is None else float(timeout_s)
     if bound_timeout <= 0 or bound_timeout > spec.max_timeout_s:
         raise ValueError("specialist_timeout_exceeds_role_limit")
     workflow_id = f"specialist:{clean_caller}:{clean_role}:{clean_req}"
     manifest = [{k: e[k] for k in ("path", "sha256", "revision") if k in e} for e in bundle]
     bundle_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    ev_text = "\n".join(
-        f"--- {e['path']} (rev={e.get('revision', 'pinned')}, sha256={e['sha256'][:12]}) ---\n{e['content']}"
-        for e in bundle
-    )
     payload: dict[str, Any] = {
         "caller": clean_caller,
         "role_id": clean_role,
+        "skill_version": spec.skill_version,
         "request_id": clean_req,
         "workflow_id": workflow_id,
         "idempotency_key": f"wf:{workflow_id}",
         "policy_digest": spec.policy_digest(),
         "execution_mode": spec.execution_mode,
         "workspace_mode": "none" if spec.execution_mode == "tool_free" else "read_only",
-        "select": dict(spec.select),
+        "selected_alias": alias,
+        "select": {"alias": alias},
         "writable_workspace": False,
         "allowed_tools": list(tools),
         "host_evidence_manifest": manifest,
         "evidence_bundle_sha256": bundle_sha,
         "timeout_s": bound_timeout,
         "continue_workflow_id": str(continue_workflow_id).strip() if continue_workflow_id else None,
-        "prompt": (
-            f"ROLE: {clean_role} (READ-ONLY, MODE={spec.execution_mode})\n"
-            f"INSTRUCTIONS: {spec.skill_instructions}\n\n"
-            f"HOST_VALIDATED_EVIDENCE:\n{ev_text or '(none)'}\n\n"
-            f"TASK:\n{clean_task}"
-        ),
+        "portable_prior": portable_prior,
+        "prompt": _build_prompt(spec, bundle, clean_task, portable_prior),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     payload["request_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return payload
 
 
-def _resolve_continuation_session(
+def get_specialist_result(workflow_id: str, *, caller: str) -> dict[str, Any]:
+    """Fetch a persisted specialist workflow result strictly scoped to its authenticated caller."""
+    wf_id = str(workflow_id or "").strip()
+    status = DBOS.get_workflow_status(wf_id) if wf_id else None
+    if status is None or status.status != "SUCCESS":
+        raise LookupError("specialist_workflow_not_found")
+    prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
+    if prior.get("caller") != str(caller or "").strip():
+        raise PermissionError("specialist_result_principal_mismatch")
+    return prior
+
+
+def _resolve_portable_continuation(
     caller: str, role_id: str, policy_digest: str, continue_workflow_id: str | None,
-) -> str | None:
+) -> dict[str, Any] | None:
     if not continue_workflow_id:
         return None
     prior_status = DBOS.get_workflow_status(continue_workflow_id)
@@ -212,9 +241,16 @@ def _resolve_continuation_session(
         raise PermissionError("continuation_principal_mismatch")
     if prior.get("policy_digest") != policy_digest:
         raise RuntimeError("policy_changed_before_continuation")
-    if not prior.get("ok") or not prior.get("session_id"):
-        raise ValueError("continuation_session_unavailable")
-    return str(prior["session_id"])
+    if not prior.get("ok"):
+        raise ValueError("continuation_prior_not_completed")
+    return {
+        "prior_workflow_id": prior["workflow_id"],
+        "prior_alias": prior.get("selected_alias"),
+        "prior_skill_version": prior.get("skill_version"),
+        "prior_evidence_bundle_sha256": prior.get("evidence_bundle_sha256"),
+        "prior_answer": str(prior.get("answer") or "")[:4000],
+        "prior_evidence": list(prior.get("evidence") or []),
+    }
 
 
 @DBOS.step()
@@ -230,16 +266,18 @@ def _call_specialist_broker_step(request: dict[str, Any]) -> dict[str, Any]:
         "ok": state == "done",
         "state": state,
         "role_id": request["role_id"],
+        "skill_version": request["skill_version"],
         "caller": request["caller"],
         "request_id": request["request_id"],
         "workflow_id": request["workflow_id"],
         "policy_digest": request["policy_digest"],
         "request_hash": request["request_hash"],
         "idempotency_key": request["idempotency_key"],
+        "selected_alias": request["selected_alias"],
+        "continue_workflow_id": request["continue_workflow_id"],
         "call_id": raw.get("call_id") or raw.get("id"),
         "lane_key": raw.get("lane_key"),
         "family": raw.get("family"),
-        "session_id": raw.get("session_id"),
         "execution_mode": request["execution_mode"],
         "workspace_mode": request["workspace_mode"],
         "writable_workspace": False,
@@ -256,10 +294,17 @@ def _call_specialist_broker_step(request: dict[str, Any]) -> dict[str, Any]:
 
 @DBOS.workflow()
 def _specialist_role_workflow(request: dict[str, Any]) -> dict[str, Any]:
-    DBOS.set_event("specialist_meta", {"role_id": request["role_id"], "policy_digest": request["policy_digest"], "request_hash": request["request_hash"]})
+    DBOS.set_event("specialist_meta", {"role_id": request["role_id"], "skill_version": request["skill_version"], "policy_digest": request["policy_digest"]})
     result = _call_specialist_broker_step(request)
     DBOS.set_event("specialist_state", {"state": result["state"], "call_id": result["call_id"]})
     return result
+
+
+def _assert_replay_matches(result: dict[str, Any], req: dict[str, Any]) -> None:
+    if result.get("policy_digest") != req["policy_digest"]:
+        raise RuntimeError("policy_changed_before_replay")
+    if result.get("request_hash") != req["request_hash"]:
+        raise RuntimeError("idempotency_conflict")
 
 
 def invoke_specialist_role(
@@ -270,42 +315,36 @@ def invoke_specialist_role(
     task: str,
     host_evidence: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
     requested_tools: tuple[str, ...] | list[str] | None = None,
+    requested_alias: str | None = None,
     timeout_s: float | None = None,
     continue_workflow_id: str | None = None,
     roles: dict[str, SpecialistRoleSpec] | None = None,
 ) -> dict[str, Any]:
-    """Durably invoke a read-only specialist role using host-verified caller & adapter facts."""
-    effective_caller = _host_verified_caller or (str(caller or "").strip())
+    """Durably invoke a read-only specialist role with portable model-agnostic follow-up."""
+    effective_caller = _host_verified_caller or str(caller or "").strip()
     if _host_verified_caller and caller is not None and str(caller).strip() != _host_verified_caller:
         raise PermissionError("caller_identity_mismatch")
+    catalog = READ_ONLY_SPECIALIST_ROLES if roles is None else roles
+    clean_role = str(role_id or "").strip()
+    if clean_role not in catalog:
+        raise PermissionError(f"disallowed_specialist_role:{clean_role}")
+    portable_prior = _resolve_portable_continuation(
+        effective_caller, clean_role, catalog[clean_role].policy_digest(),
+        str(continue_workflow_id).strip() if continue_workflow_id else None,
+    )
     req = build_specialist_request(
-        caller=effective_caller,
-        role_id=role_id,
-        request_id=request_id,
-        task=task,
-        host_evidence=host_evidence,
-        requested_tools=requested_tools,
-        adapter_enforces_tool_subset=_host_adapter_enforces_tool_subset,
-        timeout_s=timeout_s,
-        continue_workflow_id=continue_workflow_id,
-        roles=roles,
+        caller=effective_caller, role_id=clean_role, request_id=request_id, task=task,
+        host_evidence=host_evidence, requested_tools=requested_tools, requested_alias=requested_alias,
+        adapter_enforces_tool_subset=_host_adapter_enforces_tool_subset, timeout_s=timeout_s,
+        continue_workflow_id=continue_workflow_id, portable_prior=portable_prior, roles=roles,
     )
     wf_id = req["workflow_id"]
     existing = DBOS.get_workflow_status(wf_id)
     if existing is not None and existing.status == "SUCCESS":
         prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
-        if prior.get("policy_digest") != req["policy_digest"]:
-            raise RuntimeError("policy_changed_before_replay")
-        if prior.get("request_hash") != req["request_hash"]:
-            raise RuntimeError("idempotency_conflict")
+        _assert_replay_matches(prior, req)
         return {**prior, "duplicate": True}
-    req["resume_session_id"] = _resolve_continuation_session(
-        req["caller"], req["role_id"], req["policy_digest"], req["continue_workflow_id"],
-    )
     with SetWorkflowID(wf_id):
         result = _specialist_role_workflow(req)
-    if result.get("policy_digest") != req["policy_digest"]:
-        raise RuntimeError("policy_changed_before_replay")
-    if result.get("request_hash") != req["request_hash"]:
-        raise RuntimeError("idempotency_conflict")
+    _assert_replay_matches(result, req)
     return {**result, "duplicate": existing is not None}
