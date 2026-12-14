@@ -271,8 +271,8 @@ class TestPhase3RestartAutonomyAndPinning(unittest.TestCase):
             _write_json(sd / "agile.json", {"stories": [{"id": "st-rst", "title": "P3-RST Restart", "status": "ready"}], "evidence": {}, "deliveries": [], "reviews": [], "pauses": [], "review_merges": []})
             _write_json(sd / "gh.json", {
                 "prs": {
-                    "41": {"number": 41, "head": {"sha": "1" * 40}, "body": "Story: st-rst", "merged": False, "merge_commit_sha": None, "target_merge_sha": merge_sha},
-                    "42": {"number": 42, "head": {"sha": "2" * 40}, "body": "Story: st-amb", "merged": True, "merge_commit_sha": amb_sha, "target_merge_sha": amb_sha},
+                    "41": {"number": 41, "base": {"ref": "main"}, "head": {"sha": "1" * 40}, "body": "Story: st-rst", "merged": False, "merge_commit_sha": None, "target_merge_sha": merge_sha},
+                    "42": {"number": 42, "base": {"ref": "main"}, "head": {"sha": "2" * 40}, "body": "Story: st-amb", "merged": True, "merge_commit_sha": amb_sha, "target_merge_sha": amb_sha},
                 },
             })
             env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}

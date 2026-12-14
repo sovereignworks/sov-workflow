@@ -144,7 +144,7 @@ def step_author_story(
             ("base_branch", base_branch if base_branch and base_branch != "main" else ""),
             ("parent_commit_sha", parent_commit_sha), ("branch_name", branch_name),
             ("require_red_green", True if require_red_green else None), ("max_rounds", max_rounds),
-            ("reparent_onto_base", True if reparent_onto_base else None),
+            ("reparent_onto_base", True if (reparent_onto_base and (base_branch != "main" or _supports_kw(ctx.author_fn, "reparent_onto_base"))) else None),
         ) if v
     }
     if any(not _supports_kw(ctx.author_fn, k) for k in extra):
@@ -386,6 +386,23 @@ def _run_repair_author(
     return auth
 
 
+def _author_conflict_repair(
+    ctx: QARuntimeContext, story: dict[str, Any], *, sid: str, pr_number: int, branch: str,
+    decision_brief: str, shipped: dict[str, Any], reb: dict[str, Any], tel: dict[str, Any],
+) -> tuple[str | None, str | None, dict[str, Any], str | None]:
+    if ctx.base_branch != "main" and not all(_supports_kw(ctx.author_fn, k) for k in ("base_branch", "reparent_onto_base")):
+        return None, None, {**shipped, "repair_author": {"ok": False, "reason": "author_fn_missing_phase3_kwargs"}}, "conflict_repair_failed"
+    if not (budget := step_consume_repair_budget(sid, "conflict", str(reb.get("conflict_files") or shipped.get("reason")), 1)).get("allowed"):
+        return None, None, {**shipped, "budget": budget}, "conflict_repair_exhausted"
+    auth = _run_repair_author(
+        story, pr_number=pr_number,
+        feedback=f"Resolve real merge conflict against origin/{ctx.base_branch} (files: {reb.get('conflict_files') or 'unknown'}) preserving both base changes and story intent, keeping all tests passing.",
+        decision_brief=decision_brief, branch=branch, require_red_green=False, tel=tel,
+        base_branch=ctx.base_branch, parent_commit_sha=str(reb.get("base_sha") or ""), reparent_onto_base=True,
+    )
+    return (str(auth["commit_sha"]), auth.get("review_id"), shipped, None) if auth.get("ok") else (None, None, {**shipped, "repair_author": auth}, "conflict_repair_failed")
+
+
 def _ship_with_conflict_recovery(
     ctx: QARuntimeContext, program_code: str, sprint_id: str, story: dict[str, Any], *, sid: str, pr_number: int,
     branch: str, review_id: str | None, decision_brief: str, tel: dict[str, Any],
@@ -396,20 +413,11 @@ def _ship_with_conflict_recovery(
     if not ctx.enable_phase3_recovery or shipped.get("delivered") or shipped.get("reason") not in ("merge_conflict", "branch_behind"):
         return shipped, False, None
     reb = step_try_clean_rebase(branch, ctx.base_branch)
-    if reb.get("ok"):
-        new_sha, rev_id = str(reb["rebased_sha"]), None
-    else:
-        if not (budget := step_consume_repair_budget(sid, "conflict", str(reb.get("conflict_files") or shipped.get("reason")), 1)).get("allowed"):
-            return {**shipped, "budget": budget}, False, "conflict_repair_exhausted"
-        auth = _run_repair_author(
-            story, pr_number=pr_number,
-            feedback=f"Resolve real merge conflict against origin/{ctx.base_branch} (files: {reb.get('conflict_files') or 'unknown'}) preserving both base changes and story intent, keeping all tests passing.",
-            decision_brief=decision_brief, branch=branch, require_red_green=False, tel=tel,
-            base_branch=ctx.base_branch, parent_commit_sha=str(reb.get("base_sha") or ""), reparent_onto_base=True,
-        )
-        if not auth.get("ok"):
-            return {**shipped, "repair_author": auth}, False, "conflict_repair_failed"
-        new_sha, rev_id = str(auth["commit_sha"]), auth.get("review_id")
+    new_sha, rev_id, fail_payload, fail_err = (str(reb["rebased_sha"]), None, shipped, None) if reb.get("ok") else _author_conflict_repair(
+        ctx, story, sid=sid, pr_number=pr_number, branch=branch, decision_brief=decision_brief, shipped=shipped, reb=reb, tel=tel,
+    )
+    if fail_err is not None or new_sha is None:
+        return fail_payload, False, fail_err
     retried, err = _review_and_ship_repair(
         program_code, sprint_id, sid=sid, pr_number=pr_number, sha=new_sha, review_id=rev_id,
         needs_review=True, prefix="conflict_repair", tel=tel,

@@ -27,8 +27,7 @@ from dbos import (
     WorkflowHandle,
 )
 
-DEFAULT_WORKFLOW_SCHEMAS: tuple[str, ...] = ("wf_control", "wf_qa", "wf_council")
-EXECUTION_MODES: tuple[str, ...] = ("autonomous_sprint", "architect_direct")
+DEFAULT_WORKFLOW_SCHEMAS, EXECUTION_MODES = ("wf_control", "wf_qa", "wf_council"), ("autonomous_sprint", "architect_direct")
 
 
 def validate_execution_mode(mode: str | None) -> str:
@@ -61,23 +60,32 @@ def load_execution_binding(path: Path, *, expected_program: str) -> dict[str, An
     return data
 
 
+def _check_cli_binding_matches(binding: dict[str, Any], args: Any) -> tuple[str, str, str]:
+    b_base, b_dep, b_uat = str(binding.get("base_branch") or "main").strip(), str(binding.get("deploy_config_path") or "").strip(), str(binding.get("uat_url") or "").strip()
+    c_base, c_dep, c_uat = str(getattr(args, "base_branch", None) or "").strip(), str(getattr(args, "deploy_config", None) or "").strip(), str(getattr(args, "uat_url", None) or "").strip()
+    for bv, cv, err in (
+        (b_base, c_base, f"execution_binding_base_branch_mismatch:{c_base}!={b_base}"),
+        (str(Path(b_dep).resolve()) if b_dep else "", str(Path(c_dep).resolve()) if c_dep else "", "execution_binding_deploy_config_mismatch"),
+        (b_uat, c_uat, f"execution_binding_uat_url_mismatch:{c_uat}!={b_uat}"),
+    ):
+        if bv and cv and cv != bv:
+            raise ValueError(err)
+    return b_base, b_dep, b_uat
+
+
 def apply_execution_binding(args: Any) -> str | None:
     """Apply immutable execution_binding overrides onto parsed CLI args and return bound sprint_id."""
     if not args.execution_binding:
+        args.base_branch = getattr(args, "base_branch", None) or "main"
         return args.sprint_id
     binding = load_execution_binding(Path(args.execution_binding), expected_program=args.program)
-    bound_base, cli_base = str(binding.get("base_branch") or "main").strip(), str(getattr(args, "base_branch", "main") or "main").strip()
-    if cli_base not in ("main", bound_base):
-        raise ValueError(f"execution_binding_base_branch_mismatch:{cli_base}!={bound_base}")
-    bound_dep, cli_dep = str(binding.get("deploy_config_path") or "").strip(), str(getattr(args, "deploy_config", None) or "").strip()
-    if bound_dep and cli_dep and Path(cli_dep).resolve() != Path(bound_dep).resolve():
-        raise ValueError("execution_binding_deploy_config_mismatch")
-    for val, attr in ((bound_base, "base_branch"), (binding.get("deploy_config_path"), "deploy_config"), (binding.get("oracle_contract_path"), "oracle_contract"), (binding.get("execution_mode"), "execution_mode"), (binding.get("uat_url"), "uat_url")):
+    b_base, b_dep, b_uat = _check_cli_binding_matches(binding, args)
+    for val, attr in ((b_base, "base_branch"), (b_dep, "deploy_config"), (binding.get("oracle_contract_path"), "oracle_contract"), (binding.get("execution_mode"), "execution_mode"), (b_uat, "uat_url")):
         if val:
             setattr(args, attr, str(val))
     for flag in ("stop_before_merge", "enable_phase3_recovery"):
-        if binding.get(flag):
-            setattr(args, flag, True)
+        if flag in binding:
+            setattr(args, flag, bool(binding[flag]))
     return str(binding["sprint_id"])
 
 
@@ -268,8 +276,7 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         importlib.import_module(f"sov_qa.{m}")
         for m in ("author", "http_util", "loop", "oracle", "policy", "quality_gate", "review", "ship")
     )
-    enrolled = qa_policy.load_enrolled_repos(Path(args.enrolled_repos))
-    owner, short = qa_policy.assert_external_product_repo(args.repo, enrolled)
+    owner, short = qa_policy.assert_external_product_repo(args.repo, enrolled := qa_policy.load_enrolled_repos(Path(args.enrolled_repos)))
     author_tok, rev_tok = qa_http.load_token_file(args.agent_token_file), (qa_http.load_token_file(args.reviewer_agent_token_file) if args.reviewer_agent_token_file else None)
     if rev_tok is not None and rev_tok == author_tok:
         raise ValueError("reviewer_agent_token_must_differ_from_author")
@@ -323,7 +330,7 @@ def parse_qa_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("--max-story-attempts", {"type": int, "default": 2}), ("--no-bwrap", {"action": "store_true"}),
         ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
         ("--stop-before-merge", {"action": "store_true"}), ("--enable-phase3-recovery", {"action": "store_true"}),
-        ("--base-branch", {"default": "main"}),
+        ("--base-branch", {"default": None}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     return parser.parse_args(argv)
@@ -367,9 +374,11 @@ def collect_stage_usage(tel: dict[str, Any], *, stage: str, items: list[dict[str
         if isinstance(item, dict) and (rec := {k: item[k] for k in ("call_id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens") if item.get(k) is not None}):
             tel.setdefault("usage", []).append({"stage": stage, **rec})
 
-_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
-_DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
-_SENSITIVE_KEY_RE = re.compile(r"(token|password|passwd|secret|dsn|authorization|api[_-]?key|cookie)", re.IGNORECASE)
+_SCHEMA_RE, _DSN_CRED_RE, _SENSITIVE_KEY_RE = (
+    re.compile(r"^[a-z][a-z0-9_]{1,40}$"),
+    re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)"),
+    re.compile(r"(token|password|passwd|secret|dsn|authorization|api[_-]?key|cookie)", re.IGNORECASE),
+)
 
 
 def validate_schema_name(schema: str) -> str:
@@ -388,15 +397,19 @@ def scrub_secrets_obj(value: Any, *, _depth: int = 0) -> Any:
     """Recursively scrub token/password/DSN values from workflow inputs/outputs for safe display."""
     if _depth > 16:
         return "<truncated>"
-    if isinstance(value, dict):
-        return {str(k): ("<redacted>" if _SENSITIVE_KEY_RE.search(str(k)) else scrub_secrets_obj(v, _depth=_depth + 1)) for k, v in value.items()}
-    return [scrub_secrets_obj(i, _depth=_depth + 1) for i in value] if isinstance(value, (list, tuple)) else (scrub_dsn(value) if isinstance(value, str) else value)
+    return (
+        {str(k): ("<redacted>" if _SENSITIVE_KEY_RE.search(str(k)) else scrub_secrets_obj(v, _depth=_depth + 1)) for k, v in value.items()}
+        if isinstance(value, dict)
+        else ([scrub_secrets_obj(i, _depth=_depth + 1) for i in value] if isinstance(value, (list, tuple)) else (scrub_dsn(value) if isinstance(value, str) else value))
+    )
 
 
 def load_dsn_file(path: str | Path) -> str:
     """Load a PostgreSQL/SQLite DSN from a regular file without leaking its contents on failure."""
-    if not (raw := (p := Path(path)).read_text(encoding="utf-8").strip()) if Path(path).is_file() else False:
-        raise ValueError(f"workflow_dsn_file_empty:{p.name}") if Path(path).is_file() else FileNotFoundError(f"workflow_dsn_file_missing:{Path(path).name}")
+    if not (p := Path(path)).is_file():
+        raise FileNotFoundError(f"workflow_dsn_file_missing:{p.name}")
+    if not (raw := p.read_text(encoding="utf-8").strip()):
+        raise ValueError(f"workflow_dsn_file_empty:{p.name}")
     return raw
 
 

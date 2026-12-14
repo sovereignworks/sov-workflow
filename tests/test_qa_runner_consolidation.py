@@ -72,7 +72,7 @@ class QARunnerConsolidationTests(unittest.TestCase):
 
             class StubGh:
                 def list_open_prs(self, *_a, **_kw):
-                    return [{"number": 19, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "sovereignworks/sov-canary"}}}]
+                    return [{"number": 19, "base": {"ref": "main"}, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "sovereignworks/sov-canary"}}}]
 
                 def list_prs_for_head(self, *_a, **_kw):
                     return []

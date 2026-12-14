@@ -10,7 +10,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 from sov_workflow import qa_runner as qr
-from sov_workflow.runtime import apply_execution_binding, build_qa_runtime_kwargs, load_execution_binding, parse_qa_args
+from sov_workflow.runtime import (
+    apply_execution_binding,
+    build_qa_runtime_kwargs,
+    load_dsn_file,
+    load_execution_binding,
+    parse_qa_args,
+)
 
 
 def _base_cli(td: Path, *extra: str) -> list[str]:
@@ -52,10 +58,31 @@ class IsolatedTrialWorkflowTests(unittest.TestCase):
             self.assertEqual(args.deploy_config, str(dep))
             self.assertEqual(args.uat_url, "http://127.0.0.1:18999")
 
-            # CLI base-branch mismatch vs binding -> fail closed
-            args_mis = parse_qa_args(_base_cli(td, "--execution-binding", str(bpath), "--base-branch", "trial/wrong"))
-            with self.assertRaisesRegex(ValueError, "execution_binding_base_branch_mismatch"):
-                apply_execution_binding(args_mis)
+            # CLI base-branch mismatch (including explicit --base-branch main!) & UAT URL mismatch -> fail closed
+            for extra_cli, err_re in (
+                (["--base-branch", "trial/wrong"], "execution_binding_base_branch_mismatch"),
+                (["--base-branch", "main"], "execution_binding_base_branch_mismatch"),
+                (["--uat-url", "http://127.0.0.1:19999"], "execution_binding_uat_url_mismatch"),
+            ):
+                args_mis = parse_qa_args(_base_cli(td, "--execution-binding", str(bpath), *extra_cli))
+                with self.assertRaisesRegex(ValueError, err_re):
+                    apply_execution_binding(args_mis)
+
+            # Binding with explicit enable_phase3_recovery=False MUST override CLI --enable-phase3-recovery
+            bpath_off = td / "binding_off.json"
+            bpath_off.write_text(json.dumps({**binding, "enable_phase3_recovery": False, "stop_before_merge": False}), encoding="utf-8")
+            args_off = parse_qa_args(_base_cli(td, "--execution-binding", str(bpath_off), "--enable-phase3-recovery", "--stop-before-merge"))
+            apply_execution_binding(args_off)
+            self.assertFalse(args_off.enable_phase3_recovery)
+            self.assertFalse(args_off.stop_before_merge)
+
+            # Missing/empty DSN files raise FileNotFoundError / ValueError cleanly (never UnboundLocalError)
+            with self.assertRaises(FileNotFoundError):
+                load_dsn_file(td / "nonexistent.dsn")
+            empty_dsn = td / "empty.dsn"
+            empty_dsn.write_text("   \n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_dsn_file(empty_dsn)
 
             # Non-main base_branch without deploy-config -> fail closed in build_qa_runtime_kwargs
             args_no_dep = parse_qa_args(_base_cli(td, "--base-branch", "trial/recovery-20261214"))
@@ -103,13 +130,18 @@ class IsolatedTrialWorkflowTests(unittest.TestCase):
                 return {"ok": True, "pr_number": 101, "commit_sha": "1" * 40, "review_id": "rev-a1", "merged": False, "base_branch": base_branch}
             return None
 
-        def fake_author(story, **kw):
-            seen["author"].append((story["id"], kw.get("pr_number"), kw.get("base_branch"), kw.get("parent_commit_sha"), kw.get("require_red_green")))
+        def fake_author(
+            story, *, repo_slug, mirror_dir, push_url, enrolled, agent, agile=None, gh=None,
+            base_branch="main", max_rounds=2, pr_number=None, select=None, require_bwrap=True,
+            initial_feedback="", execution_mode="autonomous_sprint", decision_brief="",
+            parent_commit_sha="", branch_name="", require_red_green=False, reparent_onto_base=False,
+        ):
+            seen["author"].append((story["id"], pr_number, base_branch, parent_commit_sha or None, require_red_green or None, reparent_onto_base))
             if story["id"] == "st-a-0001":
-                return {"ok": True, "branch": "story/st-a-0001", "base_branch": kw["base_branch"], "commit_sha": "2" * 40, "pr_number": 101, "review_id": "rev-a2", "rounds": 1}
-            if kw.get("require_red_green"):
-                return {"ok": True, "branch": "repair/st-b-0002-r1", "base_branch": kw["base_branch"], "commit_sha": "4" * 40, "pr_number": 202, "review_id": "rev-b2", "rounds": 1}
-            return {"ok": True, "branch": "story/st-b-0002", "base_branch": kw["base_branch"], "commit_sha": "3" * 40, "pr_number": 201, "review_id": "rev-b1", "rounds": 1}
+                return {"ok": True, "branch": "story/st-a-0001", "base_branch": base_branch, "commit_sha": "2" * 40, "pr_number": 101, "review_id": "rev-a2", "rounds": 1}
+            if require_red_green:
+                return {"ok": True, "branch": "repair/st-b-0002-r1", "base_branch": base_branch, "commit_sha": "4" * 40, "pr_number": 202, "review_id": "rev-b2", "rounds": 1}
+            return {"ok": True, "branch": "story/st-b-0002", "base_branch": base_branch, "commit_sha": "3" * 40, "pr_number": 201, "review_id": "rev-b1", "rounds": 1}
 
         def fake_rebase(mirror_dir, *, push_url, branch, base_branch="main", git_token=None):
             seen["rebase"].append((branch, base_branch))
@@ -154,12 +186,66 @@ class IsolatedTrialWorkflowTests(unittest.TestCase):
         self.assertEqual(res["sprint_telemetry"]["auto_recovered_failures"], 2)
         # Verify EVERY single boundary stayed pinned to trial/recovery-20261214 & trusted_dep (ZERO "main"!)
         self.assertTrue(all(b == trial_branch for _, _, b in seen["recover"]))
-        self.assertTrue(all(b == trial_branch for _, _, b, _, _ in seen["author"]))
-        self.assertEqual(seen["author"][0], ("st-a-0001", 101, trial_branch, "9" * 40, None))
-        self.assertEqual(seen["author"][2], ("st-b-0002", None, trial_branch, None, True))
+        self.assertTrue(all(b == trial_branch for _, _, b, _, _, _ in seen["author"]))
+        self.assertEqual(seen["author"][0], ("st-a-0001", 101, trial_branch, "9" * 40, None, True))
+        self.assertEqual(seen["author"][1], ("st-b-0002", None, trial_branch, None, None, False))
+        self.assertEqual(seen["author"][2], ("st-b-0002", None, trial_branch, None, True, False))
         self.assertEqual(seen["rebase"], [("story/st-a-0001", trial_branch)])
         self.assertTrue(all(b == trial_branch and dep == trusted_dep for _, b, dep in seen["ship"]))
         self.assertTrue(all(b == trial_branch for _, b in seen["oracle"]))
+
+    def test_pinned_sov_qa_author_compat_on_main_conflict_and_budget_guard_on_isolated(self) -> None:
+        pinned_calls: list[dict] = []
+
+        def pinned_author(
+            story, *, repo_slug, mirror_dir, push_url, enrolled, agent, agile=None, gh=None,
+            max_rounds=2, pr_number=None, select=None, require_bwrap=True, initial_feedback="",
+            parent_commit_sha="", branch_name="", require_red_green=False,
+        ):
+            pinned_calls.append({"sid": story["id"], "pr": pr_number, "parent": parent_commit_sha, "branch": branch_name})
+            return {"ok": True, "commit_sha": "2" * 40, "pr_number": pr_number or 101, "review_id": "rev-p1", "rounds": 1}
+
+        budget_calls: list[tuple[str, dict]] = []
+
+        class _BudgetAgile:
+            def rpc(self, method: str, **kw):
+                budget_calls.append((method, kw))
+                return {"evidence": [], "deliveries": [], "reviews": []} if method == "story_history" else {"ok": True}
+
+        # 1. On main, pinned sov-qa@e52883ae author (lacking reparent_onto_base) works cleanly on conflict recovery
+        ctx_main = qr.QARuntimeContext(
+            program_code="CANARY", repo_slug="sovereignworks/sov-canary", owner="sovereignworks", short="sov-canary",
+            mirror_dir=Path("/tmp"), push_url="https://github.com/sovereignworks/sov-canary.git", enrolled={},
+            agent=SimpleNamespace(), reviewer_agent=SimpleNamespace(), agile=_BudgetAgile(), agile_reviewer=_BudgetAgile(),
+            gh_builder=SimpleNamespace(), gh_reviewer=SimpleNamespace(), review_app_id=6105695,
+            enable_phase3_recovery=True, base_branch="main", author_fn=pinned_author,
+        )
+        qr.set_qa_runtime(ctx_main)
+        res_main = qr.step_author_story.__wrapped__(
+            {"id": "st-pin-1", "title": "Main conflict"}, 101, "fix conflict", "",
+            "main", "9" * 40, "story/st-pin-1", False, 1, True,
+        )
+        self.assertTrue(res_main["ok"], res_main)
+        self.assertEqual(pinned_calls[0]["parent"], "9" * 40)
+
+        # 2. On non-main isolated branch, incompatible pinned author fails closed BEFORE consuming conflict repair budget!
+        ctx_iso = qr.QARuntimeContext(
+            program_code="CANARY", repo_slug="sovereignworks/sov-canary", owner="sovereignworks", short="sov-canary",
+            mirror_dir=Path("/tmp"), push_url="https://github.com/sovereignworks/sov-canary.git", enrolled={},
+            agent=SimpleNamespace(), reviewer_agent=SimpleNamespace(), agile=_BudgetAgile(), agile_reviewer=_BudgetAgile(),
+            gh_builder=SimpleNamespace(), gh_reviewer=SimpleNamespace(), review_app_id=6105695,
+            enable_phase3_recovery=True, base_branch="trial/recovery-20261214", author_fn=pinned_author,
+            ship_fn=lambda **_kw: {"ok": False, "delivered": False, "reason": "merge_conflict"},
+            rebase_fn=lambda *_a, **_kw: {"ok": False, "reason": "text_conflict", "base_sha": "9" * 40, "conflict_files": ["a.py"]},
+        )
+        qr.set_qa_runtime(ctx_iso)
+        tel = {"phase_timings_s": {"ship": 0.0, "coding": 0.0, "ci_wait": 0.0, "review": 0.0, "oracle": 0.0}, "stage_timestamps": {}, "model_calls": {"author": 0, "review": 0, "oracle": 0}}
+        _ship, _rec, err = qr._ship_with_conflict_recovery(
+            ctx_iso, "CANARY", "sp-1", {"id": "st-pin-2", "title": "Iso conflict"},
+            sid="st-pin-2", pr_number=101, branch="story/st-pin-2", review_id="rev-1", decision_brief="", tel=tel,
+        )
+        self.assertEqual(err, "conflict_repair_failed")
+        self.assertFalse(any(m == "record_evidence" and kw.get("kind") == "repair_budget" for m, kw in budget_calls))
 
 
 if __name__ == "__main__":
