@@ -16,6 +16,8 @@ _EXECUTION_MODES = frozenset({"tool_free", "enforced_subset"})
 
 SpecialistBrokerFn = Callable[[dict[str, Any]], dict[str, Any]]
 _broker_caller: SpecialistBrokerFn | None = None
+_host_verified_caller: str | None = None
+_host_adapter_enforces_tool_subset: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,25 +80,36 @@ READ_ONLY_SPECIALIST_ROLES: dict[str, SpecialistRoleSpec] = {
 }
 
 
-def configure_specialist_caller(broker_fn: SpecialistBrokerFn | None) -> None:
-    """Register process-local SOV-AGENT broker handler (keeps bearer tokens out of DBOS state)."""
-    global _broker_caller
+def configure_specialist_caller(
+    broker_fn: SpecialistBrokerFn | None,
+    *,
+    authenticated_caller: str | None = None,
+    adapter_enforces_tool_subset: bool = False,
+) -> None:
+    """Register process-local broker handler and host-verified caller/adapter facts (tokens stay out of DBOS)."""
+    global _broker_caller, _host_verified_caller, _host_adapter_enforces_tool_subset
     _broker_caller = broker_fn
+    _host_verified_caller = str(authenticated_caller).strip() if authenticated_caller else None
+    _host_adapter_enforces_tool_subset = bool(adapter_enforces_tool_subset)
+
+
+def _validate_one_evidence(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_host_evidence_item")
+    rel, rev, content = str(raw.get("path") or "").strip().replace("\\", "/"), str(raw.get("revision") or "").strip(), str(raw.get("content") or "")
+    bad_rel = not rel or rel.startswith("/") or ".." in rel.split("/") or any(c in rel for c in (";", "|", "`", "$", "\n", "\x00"))
+    if bad_rel:
+        raise ValueError(f"invalid_host_evidence_path:{rel!r}")
+    if rev and _ID_RE.fullmatch(rev) is None:
+        raise ValueError(f"invalid_host_evidence_revision:{rev!r}")
+    if len(content) > 16384:
+        raise ValueError(f"host_evidence_item_too_large:{rel}")
+    entry = {"path": rel, "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(), "content": content}
+    return {**entry, "revision": rev} if rev else entry
 
 
 def _validate_evidence_bundle(items: tuple[dict[str, Any], ...] | list[dict[str, Any]]) -> list[dict[str, str]]:
-    out: list[dict[str, str]] = []
-    for raw in items:
-        if not isinstance(raw, dict):
-            raise ValueError("invalid_host_evidence_item")
-        rel = str(raw.get("path") or "").strip().replace("\\", "/")
-        content = str(raw.get("content") or "")
-        if not rel or rel.startswith("/") or ".." in rel.split("/") or any(c in rel for c in (";", "|", "`", "$", "\n", "\x00")):
-            raise ValueError(f"invalid_host_evidence_path:{rel!r}")
-        if len(content) > 16384:
-            raise ValueError(f"host_evidence_item_too_large:{rel}")
-        out.append({"path": rel, "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(), "content": content})
-    return out
+    return [_validate_one_evidence(raw) for raw in items]
 
 
 def _validate_tools(
@@ -152,7 +165,12 @@ def build_specialist_request(
     if bound_timeout <= 0 or bound_timeout > spec.max_timeout_s:
         raise ValueError("specialist_timeout_exceeds_role_limit")
     workflow_id = f"specialist:{clean_caller}:{clean_role}:{clean_req}"
-    ev_text = "\n".join(f"--- {e['path']} (sha256={e['sha256'][:12]}) ---\n{e['content']}" for e in bundle)
+    manifest = [{k: e[k] for k in ("path", "sha256", "revision") if k in e} for e in bundle]
+    bundle_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    ev_text = "\n".join(
+        f"--- {e['path']} (rev={e.get('revision', 'pinned')}, sha256={e['sha256'][:12]}) ---\n{e['content']}"
+        for e in bundle
+    )
     payload: dict[str, Any] = {
         "caller": clean_caller,
         "role_id": clean_role,
@@ -165,7 +183,8 @@ def build_specialist_request(
         "select": dict(spec.select),
         "writable_workspace": False,
         "allowed_tools": list(tools),
-        "host_evidence_manifest": [{"path": e["path"], "sha256": e["sha256"]} for e in bundle],
+        "host_evidence_manifest": manifest,
+        "evidence_bundle_sha256": bundle_sha,
         "timeout_s": bound_timeout,
         "continue_workflow_id": str(continue_workflow_id).strip() if continue_workflow_id else None,
         "prompt": (
@@ -180,7 +199,9 @@ def build_specialist_request(
     return payload
 
 
-def _resolve_continuation_session(caller: str, role_id: str, continue_workflow_id: str | None) -> str | None:
+def _resolve_continuation_session(
+    caller: str, role_id: str, policy_digest: str, continue_workflow_id: str | None,
+) -> str | None:
     if not continue_workflow_id:
         return None
     prior_status = DBOS.get_workflow_status(continue_workflow_id)
@@ -189,6 +210,8 @@ def _resolve_continuation_session(caller: str, role_id: str, continue_workflow_i
     prior = dict(DBOS.retrieve_workflow(continue_workflow_id).get_result())
     if prior.get("caller") != caller or prior.get("role_id") != role_id:
         raise PermissionError("continuation_principal_mismatch")
+    if prior.get("policy_digest") != policy_digest:
+        raise RuntimeError("policy_changed_before_continuation")
     if not prior.get("ok") or not prior.get("session_id"):
         raise ValueError("continuation_session_unavailable")
     return str(prior["session_id"])
@@ -222,6 +245,8 @@ def _call_specialist_broker_step(request: dict[str, Any]) -> dict[str, Any]:
         "writable_workspace": False,
         "allowed_tools": list(request["allowed_tools"]),
         "host_evidence_manifest": list(request["host_evidence_manifest"]),
+        "evidence_bundle_sha256": request["evidence_bundle_sha256"],
+        "trace_path": raw.get("trace_path"),
         "answer": str(raw.get("answer") or ""),
         "error": str(raw.get("error") or ""),
         "evidence": evidence,
@@ -239,26 +264,28 @@ def _specialist_role_workflow(request: dict[str, Any]) -> dict[str, Any]:
 
 def invoke_specialist_role(
     *,
-    caller: str,
+    caller: str | None = None,
     role_id: str,
     request_id: str,
     task: str,
     host_evidence: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
     requested_tools: tuple[str, ...] | list[str] | None = None,
-    adapter_enforces_tool_subset: bool = False,
     timeout_s: float | None = None,
     continue_workflow_id: str | None = None,
     roles: dict[str, SpecialistRoleSpec] | None = None,
 ) -> dict[str, Any]:
-    """Durably invoke a read-only specialist role with policy-bound replay & principal-bound continuation."""
+    """Durably invoke a read-only specialist role using host-verified caller & adapter facts."""
+    effective_caller = _host_verified_caller or (str(caller or "").strip())
+    if _host_verified_caller and caller is not None and str(caller).strip() != _host_verified_caller:
+        raise PermissionError("caller_identity_mismatch")
     req = build_specialist_request(
-        caller=caller,
+        caller=effective_caller,
         role_id=role_id,
         request_id=request_id,
         task=task,
         host_evidence=host_evidence,
         requested_tools=requested_tools,
-        adapter_enforces_tool_subset=adapter_enforces_tool_subset,
+        adapter_enforces_tool_subset=_host_adapter_enforces_tool_subset,
         timeout_s=timeout_s,
         continue_workflow_id=continue_workflow_id,
         roles=roles,
@@ -272,7 +299,9 @@ def invoke_specialist_role(
         if prior.get("request_hash") != req["request_hash"]:
             raise RuntimeError("idempotency_conflict")
         return {**prior, "duplicate": True}
-    req["resume_session_id"] = _resolve_continuation_session(req["caller"], req["role_id"], req["continue_workflow_id"])
+    req["resume_session_id"] = _resolve_continuation_session(
+        req["caller"], req["role_id"], req["policy_digest"], req["continue_workflow_id"],
+    )
     with SetWorkflowID(wf_id):
         result = _specialist_role_workflow(req)
     if result.get("policy_digest") != req["policy_digest"]:
