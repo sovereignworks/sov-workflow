@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from dbos import DBOS, SetWorkflowID
@@ -13,6 +14,11 @@ from dbos import DBOS, SetWorkflowID
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 _SAFE_READ_ONLY_TOOLS = frozenset({"read_file", "grep_search", "list_dir", "git_log"})
 _EXECUTION_MODES = frozenset({"tool_free", "enforced_subset"})
+HQ_AULE_ROLE_ID = "hq_aule"
+HQ_AULE_SKILL_VERSION = "ops_triage.v1"
+HQ_AULE_LOCAL_SELECTOR: dict[str, str] = {"client": "local", "family": "local", "model": "qwen4-35b-a3b"}
+_TRIAGE_KEYS = frozenset({"job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s"})
+_PACK_REQUIRED_KEYS = frozenset({"role_id", "skill_version", "instructions", "memory_id", "memory_revision", "scheduler_owner", "evidence_refs"})
 
 SpecialistBrokerFn = Callable[[dict[str, Any]], dict[str, Any]]
 _broker_caller: SpecialistBrokerFn | None = None
@@ -30,6 +36,7 @@ class SpecialistRoleSpec:
     max_timeout_s: float
     skill_instructions: str
     policy_rules: tuple[tuple[str, str], ...] = ()
+    alias_selectors: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.skill_version or not self.allowed_aliases:
@@ -49,7 +56,7 @@ class SpecialistRoleSpec:
                 raise ValueError(f"invalid_policy_rule:{tool}:{action}")
 
     def policy_digest(self) -> str:
-        blob = {
+        blob: dict[str, Any] = {
             "role_id": self.role_id,
             "skill_version": self.skill_version,
             "allowed_aliases": list(self.allowed_aliases),
@@ -59,6 +66,8 @@ class SpecialistRoleSpec:
             "skill_instructions": self.skill_instructions,
             "policy_rules": list(self.policy_rules),
         }
+        if self.alias_selectors:
+            blob["alias_selectors"] = [[k, [list(pair) for pair in pairs]] for k, pairs in self.alias_selectors]
         return hashlib.sha256(json.dumps(blob, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -140,6 +149,11 @@ def _resolve_alias(spec: SpecialistRoleSpec, requested_alias: str | None) -> str
     return chosen
 
 
+def _resolve_select(spec: SpecialistRoleSpec, alias: str) -> dict[str, str]:
+    mapping = {k: dict(pairs) for k, pairs in spec.alias_selectors}
+    return dict(mapping[alias]) if alias in mapping else {"alias": alias}
+
+
 def _build_prompt(spec: SpecialistRoleSpec, bundle: list[dict[str, str]], task: str, portable_prior: dict[str, Any] | None) -> str:
     ev_text = "\n".join(
         f"--- {e['path']} (rev={e.get('revision', 'pinned')}, sha256={e['sha256'][:12]}) ---\n{e['content']}"
@@ -168,8 +182,9 @@ def build_specialist_request(
     continue_workflow_id: str | None = None,
     portable_prior: dict[str, Any] | None = None,
     roles: dict[str, SpecialistRoleSpec] | None = None,
+    memory_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate and freeze a bounded, read-only specialist broker request with policy & skill digests."""
+    """Validate and freeze a bounded, read-only specialist broker request with policy, skill, and memory digests."""
     catalog = READ_ONLY_SPECIALIST_ROLES if roles is None else roles
     clean_role = str(role_id or "").strip()
     if clean_role not in catalog:
@@ -201,7 +216,7 @@ def build_specialist_request(
         "execution_mode": spec.execution_mode,
         "workspace_mode": "none" if spec.execution_mode == "tool_free" else "read_only",
         "selected_alias": alias,
-        "select": {"alias": alias},
+        "select": _resolve_select(spec, alias),
         "writable_workspace": False,
         "allowed_tools": list(tools),
         "host_evidence_manifest": manifest,
@@ -211,21 +226,61 @@ def build_specialist_request(
         "portable_prior": portable_prior,
         "prompt": _build_prompt(spec, bundle, clean_task, portable_prior),
     }
+    if memory_meta:
+        payload.update(memory_meta)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     payload["request_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return payload
 
 
+def _extract_stored_request(status: Any) -> dict[str, Any]:
+    raw_in = getattr(status, "input", None)
+    if isinstance(raw_in, dict):
+        args = raw_in.get("args")
+        if isinstance(args, (list, tuple)) and args and isinstance(args[0], dict):
+            return dict(args[0])
+    return {}
+
+
+def _pending_summary(req: dict[str, Any], *, state: str = "PENDING") -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": True,
+        "accepted": True,
+        "completed": False,
+        "state": state,
+        "role_id": req["role_id"],
+        "skill_version": req["skill_version"],
+        "caller": req["caller"],
+        "request_id": req["request_id"],
+        "workflow_id": req["workflow_id"],
+        "policy_digest": req["policy_digest"],
+        "request_hash": req["request_hash"],
+        "selected_alias": req["selected_alias"],
+        "evidence_bundle_sha256": req["evidence_bundle_sha256"],
+    }
+    for key in ("memory_id", "memory_revision", "scheduler_owner", "memory_digest", "evidence_refs", "no_autonomous_actions"):
+        if key in req:
+            out[key] = req[key]
+    return out
+
+
 def get_specialist_result(workflow_id: str, *, caller: str) -> dict[str, Any]:
-    """Fetch a persisted specialist workflow result strictly scoped to its authenticated caller."""
-    wf_id = str(workflow_id or "").strip()
+    """Fetch a persisted or in-flight specialist workflow result strictly scoped to its authenticated caller."""
+    wf_id, clean_caller = str(workflow_id or "").strip(), str(caller or "").strip()
     status = DBOS.get_workflow_status(wf_id) if wf_id else None
-    if status is None or status.status != "SUCCESS":
+    if status is None:
         raise LookupError("specialist_workflow_not_found")
-    prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
-    if prior.get("caller") != str(caller or "").strip():
+    if status.status == "SUCCESS":
+        prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
+        if prior.get("caller") != clean_caller:
+            raise PermissionError("specialist_result_principal_mismatch")
+        return {**prior, "completed": True}
+    stored = _extract_stored_request(status)
+    if stored.get("caller") != clean_caller:
         raise PermissionError("specialist_result_principal_mismatch")
-    return prior
+    if status.status in ("PENDING", "ENQUEUED"):
+        return _pending_summary(stored, state=str(status.status))
+    return {"ok": False, "completed": True, "state": str(status.status), "workflow_id": wf_id, "caller": clean_caller, "error": str(status.error or status.status)}
 
 
 def _resolve_portable_continuation(
@@ -262,7 +317,7 @@ def _call_specialist_broker_step(request: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("invalid_specialist_broker_response")
     state = str(raw.get("state") or "unknown")
     evidence = [e for e in (raw.get("evidence") or []) if isinstance(e, dict)]
-    return {
+    res: dict[str, Any] = {
         "ok": state == "done",
         "state": state,
         "role_id": request["role_id"],
@@ -290,11 +345,15 @@ def _call_specialist_broker_step(request: dict[str, Any]) -> dict[str, Any]:
         "evidence": evidence,
         "attestation": dict(raw.get("attestation") or {}),
     }
+    for key in ("memory_id", "memory_revision", "scheduler_owner", "memory_digest", "evidence_refs", "triage_input", "no_autonomous_actions"):
+        if key in request:
+            res[key] = request[key]
+    return res
 
 
 @DBOS.workflow()
 def _specialist_role_workflow(request: dict[str, Any]) -> dict[str, Any]:
-    DBOS.set_event("specialist_meta", {"role_id": request["role_id"], "skill_version": request["skill_version"], "policy_digest": request["policy_digest"]})
+    DBOS.set_event("specialist_meta", {"role_id": request["role_id"], "skill_version": request["skill_version"], "policy_digest": request["policy_digest"], "caller": request["caller"], "request_hash": request["request_hash"]})
     result = _call_specialist_broker_step(request)
     DBOS.set_event("specialist_state", {"state": result["state"], "call_id": result["call_id"]})
     return result
@@ -305,6 +364,21 @@ def _assert_replay_matches(result: dict[str, Any], req: dict[str, Any]) -> None:
         raise RuntimeError("policy_changed_before_replay")
     if result.get("request_hash") != req["request_hash"]:
         raise RuntimeError("idempotency_conflict")
+
+
+def _handle_existing_workflow(existing: Any, wf_id: str, req: dict[str, Any], *, wait: bool) -> dict[str, Any]:
+    if existing.status == "SUCCESS":
+        prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
+        _assert_replay_matches(prior, req)
+        return {**prior, "completed": True, "duplicate": True}
+    stored = _extract_stored_request(existing)
+    if stored:
+        _assert_replay_matches(stored, req)
+    if not wait:
+        return {**_pending_summary(req, state=str(existing.status)), "duplicate": True}
+    prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
+    _assert_replay_matches(prior, req)
+    return {**prior, "completed": True, "duplicate": True}
 
 
 def invoke_specialist_role(
@@ -319,8 +393,10 @@ def invoke_specialist_role(
     timeout_s: float | None = None,
     continue_workflow_id: str | None = None,
     roles: dict[str, SpecialistRoleSpec] | None = None,
+    wait: bool = True,
+    memory_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Durably invoke a read-only specialist role with portable model-agnostic follow-up."""
+    """Durably invoke a read-only specialist role with portable model-agnostic follow-up (sync or detached)."""
     effective_caller = _host_verified_caller or str(caller or "").strip()
     if _host_verified_caller and caller is not None and str(caller).strip() != _host_verified_caller:
         raise PermissionError("caller_identity_mismatch")
@@ -337,14 +413,155 @@ def invoke_specialist_role(
         host_evidence=host_evidence, requested_tools=requested_tools, requested_alias=requested_alias,
         adapter_enforces_tool_subset=_host_adapter_enforces_tool_subset, timeout_s=timeout_s,
         continue_workflow_id=continue_workflow_id, portable_prior=portable_prior, roles=roles,
+        memory_meta=memory_meta,
     )
     wf_id = req["workflow_id"]
     existing = DBOS.get_workflow_status(wf_id)
-    if existing is not None and existing.status == "SUCCESS":
-        prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
-        _assert_replay_matches(prior, req)
-        return {**prior, "duplicate": True}
+    if existing is not None:
+        return _handle_existing_workflow(existing, wf_id, req, wait=wait)
+    if not wait:
+        with SetWorkflowID(wf_id):
+            DBOS.start_workflow(_specialist_role_workflow, req)
+        return {**_pending_summary(req), "duplicate": False}
     with SetWorkflowID(wf_id):
         result = _specialist_role_workflow(req)
     _assert_replay_matches(result, req)
-    return {**result, "duplicate": existing is not None}
+    return {**result, "completed": True, "duplicate": False}
+
+
+def _normalize_pack_evidence(raw_refs: Any, memory_revision: str) -> tuple[list[dict[str, str]], list[str]]:
+    if not isinstance(raw_refs, list) or not raw_refs:
+        raise ValueError("hq_aule_pack_requires_evidence_refs")
+    bundle: list[dict[str, str]] = []
+    ref_ids: list[str] = []
+    for idx, item in enumerate(raw_refs):
+        if isinstance(item, str) and _ID_RE.fullmatch(item.strip()):
+            ref_id = item.strip()
+            ref_ids.append(ref_id)
+            bundle.append({"path": f"memory/{ref_id}.txt", "revision": memory_revision, "content": f"evidence_ref={ref_id}\n"})
+            continue
+        if not isinstance(item, dict):
+            raise ValueError("invalid_hq_aule_evidence_ref")
+        validated = _validate_one_evidence(item)
+        ref_id = str(item.get("ref_id") or validated["path"]).strip()
+        if not ref_id:
+            raise ValueError(f"invalid_hq_aule_evidence_ref_id:{idx}")
+        ref_ids.append(ref_id)
+        bundle.append({"path": validated["path"], "revision": validated.get("revision") or memory_revision, "content": validated["content"]})
+    return bundle, ref_ids
+
+
+def load_hq_aule_pack(pack_path: Path | str) -> dict[str, Any]:
+    """Load and validate an approved versioned HQ-Aule skill + persistent memory snapshot from disk."""
+    raw = json.loads(Path(pack_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_hq_aule_pack_json")
+    missing = sorted(_PACK_REQUIRED_KEYS - set(raw))
+    if missing:
+        raise ValueError(f"missing_hq_aule_pack_fields:{','.join(missing)}")
+    if str(raw["role_id"]).strip() != HQ_AULE_ROLE_ID or str(raw["skill_version"]).strip() != HQ_AULE_SKILL_VERSION:
+        raise ValueError("hq_aule_pack_role_or_skill_mismatch")
+    mem_id, mem_rev = str(raw["memory_id"]).strip(), str(raw["memory_revision"]).strip()
+    sched_owner, instructions = str(raw["scheduler_owner"]).strip(), str(raw["instructions"]).strip()
+    if not (_ID_RE.fullmatch(mem_id) and _ID_RE.fullmatch(mem_rev) and sched_owner and instructions):
+        raise ValueError("invalid_hq_aule_pack_metadata")
+    bundle, ref_ids = _normalize_pack_evidence(raw["evidence_refs"], mem_rev)
+    mem_blob = {"role_id": HQ_AULE_ROLE_ID, "memory_id": mem_id, "memory_revision": mem_rev, "scheduler_owner": sched_owner, "evidence_refs": ref_ids}
+    mem_digest = hashlib.sha256(json.dumps(mem_blob, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    pinned_instructions = (
+        f"{instructions}\n"
+        f"APPROVED_MEMORY_SNAPSHOT: memory_id={mem_id} memory_revision={mem_rev} scheduler_owner={sched_owner} evidence_refs={','.join(ref_ids)}.\n"
+        "ADVISORY ONLY: no autonomous actions. Reply ONLY with JSON containing: "
+        '{"status":"stalled|unknown|progressing","next_action_owner":"...","skill_version":"ops_triage.v1",'
+        '"memory_id":"...","memory_revision":"...","evidence_refs":[...],"no_autonomous_actions":true,"reason":"..."}.'
+    )
+    spec = SpecialistRoleSpec(
+        role_id=HQ_AULE_ROLE_ID,
+        skill_version=HQ_AULE_SKILL_VERSION,
+        allowed_aliases=("local_only",),
+        execution_mode="tool_free",
+        allowed_tools=(),
+        max_timeout_s=180.0,
+        skill_instructions=pinned_instructions,
+        policy_rules=(("bash", "deny"), ("write_file", "deny"), ("edit_file", "deny")),
+        alias_selectors=(("local_only", tuple(sorted(HQ_AULE_LOCAL_SELECTOR.items()))),),
+    )
+    return {
+        "role_id": HQ_AULE_ROLE_ID, "skill_version": HQ_AULE_SKILL_VERSION, "memory_id": mem_id,
+        "memory_revision": mem_rev, "scheduler_owner": sched_owner, "memory_digest": mem_digest,
+        "evidence_refs": ref_ids, "host_evidence": bundle, "spec": spec,
+    }
+
+
+def _opt_nonneg_number(val: Any, name: str) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) < 0:
+        raise ValueError(f"invalid_triage_field:{name}")
+    return float(val)
+
+
+def validate_ops_triage_input(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate bounded synthetic ops_triage.v1 input fields (forbids caller skill/memory overrides)."""
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_triage_input")
+    if extra := sorted(set(raw) - _TRIAGE_KEYS):
+        raise ValueError(f"unexpected_triage_fields:{','.join(extra)}")
+    job_id, owner = str(raw.get("job_id") or "").strip(), str(raw.get("owner") or "").strip()
+    if not _ID_RE.fullmatch(job_id) or not owner or len(owner) > 64:
+        raise ValueError("invalid_triage_job_or_owner")
+    hb = _opt_nonneg_number(raw.get("heartbeat_age_s"), "heartbeat_age_s")
+    prog = _opt_nonneg_number(raw.get("progress_age_s"), "progress_age_s")
+    stall_raw = raw.get("stall_after_s", 300)
+    if isinstance(stall_raw, bool) or not isinstance(stall_raw, (int, float)) or float(stall_raw) <= 0:
+        raise ValueError("invalid_triage_field:stall_after_s")
+    return {"job_id": job_id, "owner": owner, "heartbeat_age_s": hb, "progress_age_s": prog, "stall_after_s": float(stall_raw)}
+
+
+def evaluate_ops_triage_rules(triage_input: dict[str, Any], *, scheduler_owner: str) -> dict[str, Any]:
+    """Deterministic reference triage verdict matching ops_triage.v1 rules."""
+    hb, prog, stall = triage_input["heartbeat_age_s"], triage_input["progress_age_s"], float(triage_input["stall_after_s"])
+    if hb is None or hb > 60.0 or prog is None:
+        status = "unknown"
+    elif prog > stall:
+        status = "stalled"
+    else:
+        status = "progressing"
+    return {"status": status, "next_action_owner": scheduler_owner, "no_autonomous_actions": True}
+
+
+def invoke_hq_aule_triage(
+    *,
+    caller: str | None = None,
+    request_id: str,
+    triage_input: dict[str, Any],
+    pack_path: Path | str,
+    wait: bool = True,
+) -> dict[str, Any]:
+    """Invoke opt-in host-pinned hq_aule/ops_triage.v1 loading approved pack + memory snapshot per job."""
+    pack = load_hq_aule_pack(pack_path)
+    clean_input = validate_ops_triage_input(triage_input)
+    task = (
+        "Question: Is this worker stalled and who owns the next action?\n"
+        f"SYNTHETIC_TASK_INPUT:\n{json.dumps(clean_input, sort_keys=True)}"
+    )
+    memory_meta = {
+        "memory_id": pack["memory_id"],
+        "memory_revision": pack["memory_revision"],
+        "scheduler_owner": pack["scheduler_owner"],
+        "memory_digest": pack["memory_digest"],
+        "evidence_refs": list(pack["evidence_refs"]),
+        "triage_input": clean_input,
+        "no_autonomous_actions": True,
+    }
+    return invoke_specialist_role(
+        caller=caller,
+        role_id=HQ_AULE_ROLE_ID,
+        request_id=request_id,
+        task=task,
+        host_evidence=pack["host_evidence"],
+        requested_alias="local_only",
+        roles={HQ_AULE_ROLE_ID: pack["spec"]},
+        wait=wait,
+        memory_meta=memory_meta,
+    )
