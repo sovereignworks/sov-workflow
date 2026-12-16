@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from dbos import DBOS
+
 from sov_workflow.runtime import launch_service_dbos
 from sov_workflow.specialist_roles import (
     HQ_AULE_LOCAL_SELECTOR,
@@ -89,6 +91,15 @@ class TestHQOpsCallableRole(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected_triage_fields"):
             validate_ops_triage_input({"job_id": "j-bad", "owner": "w", "heartbeat_age_s": 5, "progress_age_s": 10, "scheduler_owner": "attacker"})
 
+        # Invalid/non-finite pack thresholds MUST refuse at load time.
+        raw_m1 = json.loads((FIXTURES_DIR / "hq_ops_triage_m1.json").read_text(encoding="utf-8"))
+        for field, bad_val in (("heartbeat_current_s", "NaN"), ("heartbeat_current_s", -1), ("heartbeat_current_s", True), ("stall_after_s_default", "NaN"), ("stall_after_s_default", 0), ("stall_after_s_default", True)):
+            bad_pack = {**raw_m1, "skill": {**raw_m1["skill"], field: bad_val}}
+            bp = Path(self.tmp.name) / f"bad_{field}.json"
+            bp.write_text(json.dumps(bad_pack), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid_hq_ops_pack_thresholds"):
+                load_hq_ops_pack(bp)
+
     def test_deterministic_verdict_overrides_disagreeing_model_prose_detached_and_m1_to_m2_cold_restart(self) -> None:
         calls: list[dict[str, Any]] = []
         started = threading.Event()
@@ -128,11 +139,45 @@ class TestHQOpsCallableRole(unittest.TestCase):
         self.assertEqual((sub["role_id"], sub["memory_id"], sub["scheduler_owner"], sub["pack_sha256"]), ("hq_ops", "m1", "HQ", M1_EXPECTED_SHA))
         wf_m1 = sub["workflow_id"]
         self.assertTrue(started.wait(timeout=3.0))
+        wf_status = DBOS.get_workflow_status(wf_m1)
+        self.assertIsNotNone(wf_status)
+        assert wf_status is not None
+        self.assertEqual(wf_status.workflow_timeout_ms, 180000)
+        self.assertIsNotNone(wf_status.workflow_deadline_epoch_ms)
+
+        # 1b. Concurrent detached submissions with same request_id + different payload MUST NOT both succeed.
+        barrier = threading.Barrier(2)
+        race_outcomes: list[tuple[str, Any]] = []
+
+        def _race_submit(prog_val: int) -> None:
+            barrier.wait(timeout=3.0)
+            try:
+                out = invoke_hq_ops_triage(caller="hq_caller", request_id="req-race", triage_input={**stalled_in, "progress_age_s": prog_val}, pack_path=active_pack, wait=False, include_explanation=True)
+                race_outcomes.append(("ok", out))
+            except RuntimeError as exc:
+                race_outcomes.append(("err", str(exc)))
+
+        t1 = threading.Thread(target=_race_submit, args=(10,))
+        t2 = threading.Thread(target=_race_submit, args=(500,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        ok_races = [v for kind, v in race_outcomes if kind == "ok"]
+        err_races = [v for kind, v in race_outcomes if kind == "err"]
+        self.assertEqual((len(ok_races), len(err_races)), (1, 1), race_outcomes)
+        self.assertIn("idempotency_conflict", err_races[0])
+        # Wait for the winning race workflow to complete before checking call counts below.
+        for _ in range(50):
+            if get_specialist_result(ok_races[0]["workflow_id"], caller="hq_caller").get("completed"):
+                break
+            time.sleep(0.05)
 
         # 2. In-flight duplicate -> 0 extra calls; changed payload & other caller denied.
+        calls_before_dup = len(calls)
         dup_pending = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False, include_explanation=True)
         self.assertTrue(dup_pending["duplicate"])
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), calls_before_dup)
         with self.assertRaisesRegex(RuntimeError, "idempotency_conflict"):
             invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input={**stalled_in, "progress_age_s": 500}, pack_path=active_pack, wait=False, include_explanation=True)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
@@ -155,7 +200,7 @@ class TestHQOpsCallableRole(unittest.TestCase):
         # 4. Duplicate replay after completion -> frozen m1 returned, 0 extra calls; other caller denied.
         dup_done = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
         self.assertTrue(dup_done["duplicate"])
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), calls_before_dup)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
             get_specialist_result(wf_m1, caller="other_caller")
 
@@ -167,23 +212,23 @@ class TestHQOpsCallableRole(unittest.TestCase):
 
         prior_cold = get_specialist_result(wf_m1, caller="hq_caller")
         self.assertEqual((prior_cold["memory_id"], prior_cold["scheduler_owner"], prior_cold["next_owner"], prior_cold["pack_sha256"]), ("m1", "HQ", "HQ", M1_EXPECTED_SHA))
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), calls_before_dup)
 
         res_m2 = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
         self.assertEqual((res_m2["memory_id"], res_m2["scheduler_owner"], res_m2["state_classification"], res_m2["next_owner"], res_m2["pack_sha256"], res_m2["model_prose_agreed"]), ("m2", "Neon", "stalled", "Neon", M2_EXPECTED_SHA, True))
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), calls_before_dup + 1)
 
         # Routine progressing triage (default rules-only) -> 0 extra broker calls, retains job owner!
         res_prog = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-prog", triage_input={"job_id": "sched-100", "owner": "worker-beta", "heartbeat_age_s": 10, "progress_age_s": 120, "stall_after_s": 300}, pack_path=active_pack, wait=True)
-        self.assertEqual((res_prog["state_classification"], res_prog["next_owner"], res_prog["explanation_status"], len(calls)), ("progressing", "worker-beta", "skipped", 2))
+        self.assertEqual((res_prog["state_classification"], res_prog["next_owner"], res_prog["explanation_status"], len(calls)), ("progressing", "worker-beta", "skipped", calls_before_dup + 1))
 
         # 6. Invalid telemetry through full DBOS workflow -> unknown + scheduler_owner (Neon); invalid/null stall_after_s refused before dispatch.
         res_nan = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-nan", triage_input={"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": float("nan"), "stall_after_s": 300}, pack_path=active_pack, wait=True)
-        self.assertEqual((res_nan["state_classification"], res_nan["next_owner"], len(calls)), ("unknown", "Neon", 2))
+        self.assertEqual((res_nan["state_classification"], res_nan["next_owner"], len(calls)), ("unknown", "Neon", calls_before_dup + 1))
         for bad_s in (float("inf"), None):
             with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
                 invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-bad-s", triage_input={"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": bad_s}, pack_path=active_pack, wait=True)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), calls_before_dup + 1)
 
         # 7. Optional explanation failure (failed status OR exception) -> preserves ok=False/state="failed" AND keeps verified verdict!
         res_fail = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-fail", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
@@ -191,4 +236,4 @@ class TestHQOpsCallableRole(unittest.TestCase):
         res_exc = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-exc", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
         self.assertEqual((res_exc["ok"], res_exc["state"], res_exc["explanation_ok"], res_exc["verdict_ok"], res_exc["state_classification"], res_exc["next_owner"]), (False, "failed", False, True, "stalled", "Neon"))
         self.assertIn("broker_unavailable", res_exc["explanation_error"])
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), calls_before_dup + 3)

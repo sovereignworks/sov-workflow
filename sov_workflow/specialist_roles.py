@@ -5,12 +5,13 @@ import hashlib
 import json
 import math
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from dbos import DBOS, SetWorkflowID
+from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 _SAFE_READ_ONLY_TOOLS = frozenset({"read_file", "grep_search", "list_dir", "git_log"})
@@ -33,6 +34,7 @@ SpecialistBrokerFn = Callable[[dict[str, Any]], dict[str, Any]]
 _broker_caller: SpecialistBrokerFn | None = None
 _host_verified_caller: str | None = None
 _host_adapter_enforces_tool_subset: bool = False
+_submit_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -516,6 +518,24 @@ def _handle_existing_workflow(existing: Any, wf_id: str, req: dict[str, Any], *,
     return {**prior, "completed": True, "duplicate": True}
 
 
+def _start_or_attach_workflow(wf_id: str, req: dict[str, Any], *, wait: bool) -> dict[str, Any]:
+    timeout_s = float(req["timeout_s"])
+    with _submit_lock:
+        existing = DBOS.get_workflow_status(wf_id)
+        if existing is not None:
+            return _handle_existing_workflow(existing, wf_id, req, wait=wait)
+        with SetWorkflowID(wf_id), SetWorkflowTimeout(timeout_s):
+            handle = DBOS.start_workflow(_specialist_role_workflow, req)
+        stored = _extract_stored_request(DBOS.get_workflow_status(wf_id))
+        if stored:
+            _assert_replay_matches(stored, req)
+        if not wait:
+            return {**_pending_summary(req), "duplicate": False}
+    result = dict(handle.get_result())
+    _assert_replay_matches(result, req)
+    return {**result, "completed": True, "duplicate": False}
+
+
 def invoke_specialist_role(
     *,
     caller: str | None = None,
@@ -550,18 +570,7 @@ def invoke_specialist_role(
         continue_workflow_id=continue_workflow_id, portable_prior=portable_prior, roles=roles,
         memory_meta=memory_meta,
     )
-    wf_id = req["workflow_id"]
-    existing = DBOS.get_workflow_status(wf_id)
-    if existing is not None:
-        return _handle_existing_workflow(existing, wf_id, req, wait=wait)
-    if not wait:
-        with SetWorkflowID(wf_id):
-            DBOS.start_workflow(_specialist_role_workflow, req)
-        return {**_pending_summary(req), "duplicate": False}
-    with SetWorkflowID(wf_id):
-        result = _specialist_role_workflow(req)
-    _assert_replay_matches(result, req)
-    return {**result, "completed": True, "duplicate": False}
+    return _start_or_attach_workflow(req["workflow_id"], req, wait=wait)
 
 
 def _normalize_pack_evidence(raw_refs: Any, memory_revision: str) -> tuple[list[dict[str, str]], list[str]]:
@@ -586,6 +595,14 @@ def _normalize_pack_evidence(raw_refs: Any, memory_revision: str) -> tuple[list[
     return bundle, ref_ids
 
 
+def _parse_pack_thresholds(skill: dict[str, Any]) -> tuple[float, float]:
+    hb_cur = _valid_finite_nonneg(skill.get("heartbeat_current_s", 60))
+    stall_raw = skill.get("stall_after_s_default", 300)
+    if hb_cur is None or isinstance(stall_raw, bool) or not isinstance(stall_raw, (int, float)) or not math.isfinite(float(stall_raw)) or float(stall_raw) <= 0.0:
+        raise ValueError("invalid_hq_ops_pack_thresholds")
+    return hb_cur, float(stall_raw)
+
+
 def _parse_v1_hq_ops_pack(raw: dict[str, Any]) -> dict[str, Any]:
     skill = raw.get("skill")
     snaps = raw.get("memory_snapshot")
@@ -596,8 +613,7 @@ def _parse_v1_hq_ops_pack(raw: dict[str, Any]) -> dict[str, Any]:
     legacy_ids = [str(x).strip() for x in (raw.get("legacy_role_ids") or []) if str(x).strip()]
     skill_ver = str(skill.get("skill_version") or "").strip()
     instructions = str(skill.get("instructions") or "").strip()
-    hb_cur = float(skill.get("heartbeat_current_s", 60))
-    stall_def = float(skill.get("stall_after_s_default", 300))
+    hb_cur, stall_def = _parse_pack_thresholds(skill)
     mem = snaps[0]
     mem_id = str(mem.get("memory_id") or "").strip()
     mem_rev_raw = mem.get("revision")
