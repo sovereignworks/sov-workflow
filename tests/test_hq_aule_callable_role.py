@@ -45,8 +45,10 @@ class TestHQOpsCallableRole(unittest.TestCase):
         self.assertEqual((p1["role_id"], p1["display_name"], p1["legacy_role_ids"], p1["memory_id"], p1["memory_revision"], p1["scheduler_owner"], p1["evidence_refs"]), ("hq_ops", "HQ Operations", ["hq_aule"], "m1", "1", "HQ", ["synthetic:decision-0001"]))
         self.assertEqual((p2["role_id"], p2["memory_id"], p2["memory_revision"], p2["scheduler_owner"], p2["evidence_refs"]), ("hq_ops", "m2", "1", "Neon", ["synthetic:decision-0002"]))
 
-        # Verify exact classification + next_owner rules (progressing -> job owner; stalled/unknown -> scheduler_owner).
+        # Verify exact classification + next_owner rules (including R1 direct-helper reproductions).
         cases = [
+            ({"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 10, "stall_after_s": 300}, "progressing", "worker"),
+            ({"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": float("nan"), "stall_after_s": 300}, "unknown", "HQ"),
             ({"job_id": "j-1", "owner": "worker-7", "heartbeat_age_s": 12, "progress_age_s": 420}, "stalled", "HQ"),
             ({"job_id": "j-2", "owner": "worker-7", "heartbeat_age_s": 60, "progress_age_s": 301}, "stalled", "HQ"),
             ({"job_id": "j-3", "owner": "worker-7", "heartbeat_age_s": 61, "progress_age_s": 420}, "unknown", "HQ"),
@@ -60,13 +62,18 @@ class TestHQOpsCallableRole(unittest.TestCase):
             ({"job_id": "j-11", "owner": "worker-7", "heartbeat_age_s": 10, "progress_age_s": 300}, "progressing", "worker-7"),
         ]
         for raw, exp_state, exp_owner in cases:
-            v = evaluate_ops_triage_rules(validate_ops_triage_input(raw), scheduler_owner="HQ")
-            self.assertEqual((v["state"], v["next_owner"], v["no_autonomous_actions"]), (exp_state, exp_owner, True), raw)
+            v_direct = evaluate_ops_triage_rules(raw, scheduler_owner="HQ")
+            v_valid = evaluate_ops_triage_rules(validate_ops_triage_input(raw), scheduler_owner="HQ")
+            self.assertEqual((v_direct["state"], v_direct["next_owner"], v_direct["no_autonomous_actions"]), (exp_state, exp_owner, True), raw)
+            self.assertEqual((v_valid["state"], v_valid["next_owner"], v_valid["no_autonomous_actions"]), (exp_state, exp_owner, True), raw)
 
-        # Invalid stall_after_s MUST refuse (not coerce to unknown).
+        # Invalid stall_after_s MUST refuse both in validate_ops_triage_input AND direct evaluate_ops_triage_rules (R1 Infinity repro!).
         for bad_stall in (0, -10, True, False, float("inf"), float("nan"), "300"):
+            bad_in = {"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": bad_stall}
             with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
-                validate_ops_triage_input({"job_id": "j-s", "owner": "w", "heartbeat_age_s": 5, "progress_age_s": 10, "stall_after_s": bad_stall})
+                validate_ops_triage_input(bad_in)
+            with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
+                evaluate_ops_triage_rules(bad_in, scheduler_owner="HQ")
 
         # Caller override fields MUST refuse.
         with self.assertRaisesRegex(ValueError, "unexpected_triage_fields"):
@@ -151,3 +158,11 @@ class TestHQOpsCallableRole(unittest.TestCase):
         res_prog = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-prog", triage_input={"job_id": "sched-100", "owner": "worker-beta", "heartbeat_age_s": 10, "progress_age_s": 120, "stall_after_s": 300}, pack_path=active_pack, wait=True)
         self.assertEqual((res_prog["state_classification"], res_prog["next_owner"]), ("progressing", "worker-beta"))
         self.assertEqual(len(calls), 3)
+
+        # 6. Invalid telemetry through full DBOS workflow -> unknown + scheduler_owner (Neon); invalid stall_after_s refused before broker dispatch.
+        res_nan = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-nan", triage_input={"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": float("nan"), "stall_after_s": 300}, pack_path=active_pack, wait=True)
+        self.assertEqual((res_nan["state_classification"], res_nan["next_owner"]), ("unknown", "Neon"))
+        self.assertEqual(len(calls), 4)
+        with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
+            invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-inf", triage_input={"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": float("inf")}, pack_path=active_pack, wait=True)
+        self.assertEqual(len(calls), 4)

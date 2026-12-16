@@ -600,6 +600,13 @@ def _valid_finite_nonneg(val: Any) -> float | None:
     return fval if (math.isfinite(fval) and fval >= 0.0) else None
 
 
+def _validate_stall_after(raw_val: Any, *, default: float = 300.0) -> float:
+    val = default if raw_val is None else raw_val
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+        raise ValueError("invalid_triage_field:stall_after_s")
+    return float(val)
+
+
 def validate_ops_triage_input(raw: dict[str, Any], *, stall_after_default: float = 300.0) -> dict[str, Any]:
     """Validate bounded synthetic ops_triage.v1 input; invalid heartbeat/progress yields unknown, invalid stall_after_s refuses."""
     if not isinstance(raw, dict):
@@ -609,17 +616,13 @@ def validate_ops_triage_input(raw: dict[str, Any], *, stall_after_default: float
     job_id, owner = str(raw.get("job_id") or "").strip(), str(raw.get("owner") or "").strip()
     if not _ID_RE.fullmatch(job_id) or not owner or len(owner) > 64:
         raise ValueError("invalid_triage_job_or_owner")
-    stall_raw = raw.get("stall_after_s", stall_after_default)
-    if stall_raw is None:
-        stall_raw = stall_after_default
-    if isinstance(stall_raw, bool) or not isinstance(stall_raw, (int, float)) or not math.isfinite(float(stall_raw)) or float(stall_raw) <= 0.0:
-        raise ValueError("invalid_triage_field:stall_after_s")
+    stall_val = _validate_stall_after(raw.get("stall_after_s", stall_after_default), default=stall_after_default)
     return {
         "job_id": job_id,
         "owner": owner,
         "heartbeat_age_s": _valid_finite_nonneg(raw.get("heartbeat_age_s")),
         "progress_age_s": _valid_finite_nonneg(raw.get("progress_age_s")),
-        "stall_after_s": float(stall_raw),
+        "stall_after_s": stall_val,
     }
 
 
@@ -630,9 +633,9 @@ def evaluate_ops_triage_rules(
     heartbeat_current_s: float = 60.0,
 ) -> dict[str, Any]:
     """Deterministic authoritative ops_triage.v1 verdict (progressing -> job owner; stalled/unknown -> scheduler_owner)."""
+    stall = _validate_stall_after(triage_input.get("stall_after_s", 300.0))
     hb = _valid_finite_nonneg(triage_input.get("heartbeat_age_s"))
     prog = _valid_finite_nonneg(triage_input.get("progress_age_s"))
-    stall = float(triage_input["stall_after_s"])
     if hb is None or hb > heartbeat_current_s or prog is None:
         state, next_owner = "unknown", scheduler_owner
     elif prog > stall:
