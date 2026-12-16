@@ -26,7 +26,7 @@ _PACK_REQUIRED_KEYS = frozenset({"role_id", "skill_version", "instructions", "me
 _RESULT_META_KEYS = (
     "display_name", "legacy_role_ids", "pack_format", "pack_sha256",
     "memory_id", "memory_revision", "scheduler_owner", "memory_digest",
-    "evidence_refs", "triage_input", "no_autonomous_actions",
+    "evidence_refs", "triage_input", "include_explanation", "no_autonomous_actions",
 )
 
 SpecialistBrokerFn = Callable[[dict[str, Any]], dict[str, Any]]
@@ -377,36 +377,119 @@ def _parse_model_json_obj(text: str) -> dict[str, Any] | None:
     return last
 
 
-def _reconcile_deterministic_triage(request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-    """Ensure deterministic classification & approved-memory owner ALWAYS stand even if model prose disagrees."""
-    auth_verdict = request.get("deterministic_triage")
-    if not isinstance(auth_verdict, dict):
-        return result
-    parsed = _parse_model_json_obj(str(result.get("answer") or ""))
-    model_state = str((parsed or {}).get("state") or (parsed or {}).get("status") or "").strip().lower() or None
-    model_owner = str((parsed or {}).get("next_owner") or (parsed or {}).get("next_action_owner") or "").strip() or None
-    agreed = model_state == auth_verdict["state"] and model_owner == auth_verdict["next_owner"]
-    disagreement = None if agreed else {
-        "authoritative_state": auth_verdict["state"], "model_state": model_state,
-        "authoritative_next_owner": auth_verdict["next_owner"], "model_next_owner": model_owner,
-    }
-    return {
-        **result,
+def _rules_only_triage_result(request: dict[str, Any], auth_verdict: dict[str, Any]) -> dict[str, Any]:
+    res: dict[str, Any] = {
         "ok": True,
+        "state": "done",
+        "verdict_ok": True,
+        "role_id": request["role_id"],
+        "skill_version": request["skill_version"],
+        "caller": request["caller"],
+        "request_id": request["request_id"],
+        "workflow_id": request["workflow_id"],
+        "policy_digest": request["policy_digest"],
+        "request_hash": request["request_hash"],
+        "idempotency_key": request["idempotency_key"],
+        "selected_alias": request["selected_alias"],
+        "continue_workflow_id": request["continue_workflow_id"],
+        "call_id": None,
+        "lane_key": None,
+        "family": None,
+        "execution_mode": "deterministic_rules",
+        "workspace_mode": request["workspace_mode"],
+        "writable_workspace": False,
+        "allowed_tools": list(request["allowed_tools"]),
+        "host_evidence_manifest": list(request["host_evidence_manifest"]),
+        "evidence_bundle_sha256": request["evidence_bundle_sha256"],
+        "trace_path": None,
+        "answer": "",
+        "error": "",
+        "evidence": [],
+        "attestation": {},
         "triage_verdict": dict(auth_verdict),
         "state_classification": auth_verdict["state"],
         "next_owner": auth_verdict["next_owner"],
+        "explanation_requested": False,
+        "explanation_ok": None,
+        "explanation_status": "skipped",
+        "explanation_error": "",
+        "model_prose_agreed": None,
+        "model_disagreement": None,
+        "no_autonomous_actions": True,
+    }
+    for key in _RESULT_META_KEYS:
+        if key in request:
+            res[key] = request[key]
+    return res
+
+
+def _compare_model_prose(answer: str, auth_verdict: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    parsed = _parse_model_json_obj(answer) or {}
+    model_state = str(parsed.get("state") or parsed.get("status") or "").strip().lower() or None
+    model_owner = str(parsed.get("next_owner") or parsed.get("next_action_owner") or "").strip() or None
+    if model_state == auth_verdict["state"] and model_owner == auth_verdict["next_owner"]:
+        return True, None
+    return False, {
+        "authoritative_state": auth_verdict["state"], "model_state": model_state,
+        "authoritative_next_owner": auth_verdict["next_owner"], "model_next_owner": model_owner,
+    }
+
+
+def _reconcile_deterministic_triage(request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Keep verified deterministic verdict while preserving broker failure honestly (never ok=True on failed inference)."""
+    auth_verdict = request.get("deterministic_triage")
+    if not isinstance(auth_verdict, dict):
+        return result
+    base: dict[str, Any] = {
+        **result,
+        "verdict_ok": True,
+        "triage_verdict": dict(auth_verdict),
+        "state_classification": auth_verdict["state"],
+        "next_owner": auth_verdict["next_owner"],
+        "explanation_requested": True,
+        "no_autonomous_actions": True,
+    }
+    broker_state = str(result.get("state") or "failed")
+    if not (bool(result.get("ok")) and broker_state == "done"):
+        err_text = str(result.get("error") or "")
+        return {
+            **base,
+            "ok": False,
+            "state": broker_state,
+            "error": err_text,
+            "explanation_ok": False,
+            "explanation_status": broker_state,
+            "explanation_error": err_text or broker_state,
+            "model_prose_agreed": None,
+            "model_disagreement": None,
+        }
+    agreed, disagreement = _compare_model_prose(str(result.get("answer") or ""), auth_verdict)
+    return {
+        **base,
+        "ok": True,
+        "state": "done",
+        "explanation_ok": True,
+        "explanation_status": "done",
+        "explanation_error": "",
         "model_prose_agreed": agreed,
         "model_disagreement": disagreement,
-        "no_autonomous_actions": True,
     }
 
 
 @DBOS.workflow()
 def _specialist_role_workflow(request: dict[str, Any]) -> dict[str, Any]:
     DBOS.set_event("specialist_meta", {"role_id": request["role_id"], "skill_version": request["skill_version"], "policy_digest": request["policy_digest"], "caller": request["caller"], "request_hash": request["request_hash"]})
-    raw_result = _call_specialist_broker_step(request)
-    result = _reconcile_deterministic_triage(request, raw_result)
+    auth_verdict = request.get("deterministic_triage")
+    if isinstance(auth_verdict, dict) and not request.get("include_explanation", False):
+        result = _rules_only_triage_result(request, auth_verdict)
+    else:
+        try:
+            raw_result = _call_specialist_broker_step(request)
+        except Exception as exc:
+            if not isinstance(auth_verdict, dict):
+                raise
+            raw_result = {**_rules_only_triage_result(request, auth_verdict), "ok": False, "state": "failed", "error": str(exc), "execution_mode": request["execution_mode"]}
+        result = _reconcile_deterministic_triage(request, raw_result)
     DBOS.set_event("specialist_state", {"state": result["state"], "call_id": result["call_id"]})
     return result
 
@@ -600,15 +683,15 @@ def _valid_finite_nonneg(val: Any) -> float | None:
     return fval if (math.isfinite(fval) and fval >= 0.0) else None
 
 
-def _validate_stall_after(raw_val: Any, *, default: float = 300.0) -> float:
-    val = default if raw_val is None else raw_val
+def _validate_stall_after(raw: dict[str, Any], *, default: float = 300.0) -> float:
+    val = raw.get("stall_after_s", default)
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
         raise ValueError("invalid_triage_field:stall_after_s")
     return float(val)
 
 
 def validate_ops_triage_input(raw: dict[str, Any], *, stall_after_default: float = 300.0) -> dict[str, Any]:
-    """Validate bounded synthetic ops_triage.v1 input; invalid heartbeat/progress yields unknown, invalid stall_after_s refuses."""
+    """Validate bounded synthetic ops_triage.v1 input; invalid heartbeat/progress yields unknown, invalid/null stall_after_s refuses."""
     if not isinstance(raw, dict):
         raise ValueError("invalid_triage_input")
     if extra := sorted(set(raw) - _TRIAGE_KEYS):
@@ -616,7 +699,7 @@ def validate_ops_triage_input(raw: dict[str, Any], *, stall_after_default: float
     job_id, owner = str(raw.get("job_id") or "").strip(), str(raw.get("owner") or "").strip()
     if not _ID_RE.fullmatch(job_id) or not owner or len(owner) > 64:
         raise ValueError("invalid_triage_job_or_owner")
-    stall_val = _validate_stall_after(raw.get("stall_after_s", stall_after_default), default=stall_after_default)
+    stall_val = _validate_stall_after(raw, default=stall_after_default)
     return {
         "job_id": job_id,
         "owner": owner,
@@ -633,7 +716,7 @@ def evaluate_ops_triage_rules(
     heartbeat_current_s: float = 60.0,
 ) -> dict[str, Any]:
     """Deterministic authoritative ops_triage.v1 verdict (progressing -> job owner; stalled/unknown -> scheduler_owner)."""
-    stall = _validate_stall_after(triage_input.get("stall_after_s", 300.0))
+    stall = _validate_stall_after(triage_input, default=300.0)
     hb = _valid_finite_nonneg(triage_input.get("heartbeat_age_s"))
     prog = _valid_finite_nonneg(triage_input.get("progress_age_s"))
     if hb is None or hb > heartbeat_current_s or prog is None:
@@ -656,8 +739,11 @@ def invoke_hq_ops_triage(
     triage_input: dict[str, Any],
     pack_path: Path | str,
     wait: bool = True,
+    include_explanation: bool = False,
 ) -> dict[str, Any]:
-    """Invoke opt-in host-pinned HQ Operations (hq_ops / ops_triage.v1) loading approved pack + memory snapshot per job."""
+    """Invoke opt-in host-pinned HQ Operations (hq_ops / ops_triage.v1); rules-only by default (zero broker calls), opt-in explanation."""
+    if not isinstance(include_explanation, bool):
+        raise ValueError("invalid_triage_field:include_explanation")
     pack = load_hq_ops_pack(pack_path)
     clean_input = validate_ops_triage_input(triage_input, stall_after_default=float(pack["stall_after_s_default"]))
     verdict = {
@@ -683,6 +769,7 @@ def invoke_hq_ops_triage(
         "evidence_refs": list(pack["evidence_refs"]),
         "triage_input": clean_input,
         "deterministic_triage": verdict,
+        "include_explanation": include_explanation,
         "no_autonomous_actions": True,
     }
     return invoke_specialist_role(

@@ -12,6 +12,7 @@ from typing import Any
 from sov_workflow.runtime import launch_service_dbos
 from sov_workflow.specialist_roles import (
     HQ_AULE_LOCAL_SELECTOR,
+    _reconcile_deterministic_triage,
     configure_specialist_caller,
     evaluate_ops_triage_rules,
     get_specialist_result,
@@ -67,13 +68,22 @@ class TestHQOpsCallableRole(unittest.TestCase):
             self.assertEqual((v_direct["state"], v_direct["next_owner"], v_direct["no_autonomous_actions"]), (exp_state, exp_owner, True), raw)
             self.assertEqual((v_valid["state"], v_valid["next_owner"], v_valid["no_autonomous_actions"]), (exp_state, exp_owner, True), raw)
 
-        # Invalid stall_after_s MUST refuse both in validate_ops_triage_input AND direct evaluate_ops_triage_rules (R1 Infinity repro!).
-        for bad_stall in (0, -10, True, False, float("inf"), float("nan"), "300"):
+        # Invalid or explicit null stall_after_s MUST refuse both in validate_ops_triage_input AND direct evaluate_ops_triage_rules; omitted key defaults to 300.
+        self.assertEqual(validate_ops_triage_input({"job_id": "j-def", "owner": "w", "heartbeat_age_s": 5, "progress_age_s": 10})["stall_after_s"], 300.0)
+        for bad_stall in (None, 0, -10, True, False, float("inf"), float("nan"), "300"):
             bad_in = {"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": bad_stall}
             with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
                 validate_ops_triage_input(bad_in)
             with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
                 evaluate_ops_triage_rules(bad_in, scheduler_owner="HQ")
+
+        # Direct _reconcile_deterministic_triage check: broker failure MUST keep ok=False, state="failed", while preserving verified verdict!
+        v_stalled = evaluate_ops_triage_rules({"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 420}, scheduler_owner="HQ")
+        reconciled_fail = _reconcile_deterministic_triage({"deterministic_triage": v_stalled}, {"state": "failed", "ok": False, "error": "unavailable"})
+        self.assertEqual(
+            (reconciled_fail["state"], reconciled_fail["ok"], reconciled_fail["error"], reconciled_fail["explanation_ok"], reconciled_fail["explanation_status"], reconciled_fail["explanation_error"], reconciled_fail["verdict_ok"], reconciled_fail["state_classification"], reconciled_fail["next_owner"]),
+            ("failed", False, "unavailable", False, "failed", "unavailable", True, "stalled", "HQ"),
+        )
 
         # Caller override fields MUST refuse.
         with self.assertRaisesRegex(ValueError, "unexpected_triage_fields"):
@@ -95,6 +105,10 @@ class TestHQOpsCallableRole(unittest.TestCase):
                 # Deliberately return WRONG disagreeing model prose to prove deterministic DBOS verdict stands!
                 wrong = {"state": "progressing", "next_owner": "wrong_actor", "reason": "Model prose mistakenly disagreed."}
                 return {"state": "done", "call_id": f"call-{len(calls)}", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": json.dumps(wrong), "attestation": {"id": f"call-{len(calls)}", "family": "local", "state": "done"}}
+            if req["request_id"] == "req-m2-fail":
+                return {"state": "failed", "call_id": f"call-{len(calls)}", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": "", "error": "unavailable", "attestation": {}}
+            if req["request_id"] == "req-m2-exc":
+                raise RuntimeError("broker_unavailable")
             verdict = evaluate_ops_triage_rules(req["triage_input"], scheduler_owner=req["scheduler_owner"])
             ans = {**verdict, "skill_version": req["skill_version"], "memory_id": req["memory_id"], "memory_revision": req["memory_revision"], "evidence_refs": req["evidence_refs"]}
             return {"state": "done", "call_id": f"call-{len(calls)}", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": json.dumps(ans), "attestation": {"id": f"call-{len(calls)}", "family": "local", "state": "done"}}
@@ -104,19 +118,23 @@ class TestHQOpsCallableRole(unittest.TestCase):
         active_pack.write_text((FIXTURES_DIR / "hq_ops_triage_m1.json").read_text(encoding="utf-8"), encoding="utf-8")
         stalled_in = {"job_id": "sched-99", "owner": "worker-alpha", "heartbeat_age_s": 15, "progress_age_s": 420, "stall_after_s": 300}
 
-        # 1. Detached non-blocking submit returns durable workflow_id BEFORE completion.
-        sub = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False)
+        # 0. Routine triage default (include_explanation=False) is rules-only: ZERO broker calls!
+        res_rules = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1-rules", triage_input=stalled_in, pack_path=active_pack, wait=True)
+        self.assertEqual((res_rules["ok"], res_rules["state"], res_rules["verdict_ok"], res_rules["state_classification"], res_rules["next_owner"], res_rules["explanation_requested"], res_rules["explanation_status"], res_rules["pack_sha256"], len(calls)), (True, "done", True, "stalled", "HQ", False, "skipped", M1_EXPECTED_SHA, 0))
+
+        # 1. Explicit include_explanation=True detached submit returns durable workflow_id BEFORE completion.
+        sub = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False, include_explanation=True)
         self.assertTrue(sub["accepted"] and not sub["completed"])
         self.assertEqual((sub["role_id"], sub["memory_id"], sub["scheduler_owner"], sub["pack_sha256"]), ("hq_ops", "m1", "HQ", M1_EXPECTED_SHA))
         wf_m1 = sub["workflow_id"]
         self.assertTrue(started.wait(timeout=3.0))
 
         # 2. In-flight duplicate -> 0 extra calls; changed payload & other caller denied.
-        dup_pending = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False)
+        dup_pending = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False, include_explanation=True)
         self.assertTrue(dup_pending["duplicate"])
         self.assertEqual(len(calls), 1)
         with self.assertRaisesRegex(RuntimeError, "idempotency_conflict"):
-            invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input={**stalled_in, "progress_age_s": 500}, pack_path=active_pack, wait=False)
+            invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input={**stalled_in, "progress_age_s": 500}, pack_path=active_pack, wait=False, include_explanation=True)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
             get_specialist_result(wf_m1, caller="other_caller")
 
@@ -129,13 +147,13 @@ class TestHQOpsCallableRole(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertTrue(res_m1.get("completed") and res_m1.get("ok"))
-        self.assertEqual((res_m1["state_classification"], res_m1["next_owner"], res_m1["model_prose_agreed"], res_m1["no_autonomous_actions"]), ("stalled", "HQ", False, True))
+        self.assertEqual((res_m1["state_classification"], res_m1["next_owner"], res_m1["model_prose_agreed"], res_m1["explanation_ok"], res_m1["verdict_ok"], res_m1["no_autonomous_actions"]), ("stalled", "HQ", False, True, True, True))
         self.assertEqual(res_m1["triage_verdict"]["memory_id"], "m1")
         self.assertEqual(res_m1["triage_verdict"]["evidence_refs"], ["synthetic:decision-0001"])
         self.assertEqual(res_m1["model_disagreement"]["model_next_owner"], "wrong_actor")
 
         # 4. Duplicate replay after completion -> frozen m1 returned, 0 extra calls; other caller denied.
-        dup_done = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True)
+        dup_done = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
         self.assertTrue(dup_done["duplicate"])
         self.assertEqual(len(calls), 1)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
@@ -151,18 +169,26 @@ class TestHQOpsCallableRole(unittest.TestCase):
         self.assertEqual((prior_cold["memory_id"], prior_cold["scheduler_owner"], prior_cold["next_owner"], prior_cold["pack_sha256"]), ("m1", "HQ", "HQ", M1_EXPECTED_SHA))
         self.assertEqual(len(calls), 1)
 
-        res_m2 = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2", triage_input=stalled_in, pack_path=active_pack, wait=True)
+        res_m2 = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
         self.assertEqual((res_m2["memory_id"], res_m2["scheduler_owner"], res_m2["state_classification"], res_m2["next_owner"], res_m2["pack_sha256"], res_m2["model_prose_agreed"]), ("m2", "Neon", "stalled", "Neon", M2_EXPECTED_SHA, True))
         self.assertEqual(len(calls), 2)
 
+        # Routine progressing triage (default rules-only) -> 0 extra broker calls, retains job owner!
         res_prog = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-prog", triage_input={"job_id": "sched-100", "owner": "worker-beta", "heartbeat_age_s": 10, "progress_age_s": 120, "stall_after_s": 300}, pack_path=active_pack, wait=True)
-        self.assertEqual((res_prog["state_classification"], res_prog["next_owner"]), ("progressing", "worker-beta"))
-        self.assertEqual(len(calls), 3)
+        self.assertEqual((res_prog["state_classification"], res_prog["next_owner"], res_prog["explanation_status"], len(calls)), ("progressing", "worker-beta", "skipped", 2))
 
-        # 6. Invalid telemetry through full DBOS workflow -> unknown + scheduler_owner (Neon); invalid stall_after_s refused before broker dispatch.
+        # 6. Invalid telemetry through full DBOS workflow -> unknown + scheduler_owner (Neon); invalid/null stall_after_s refused before dispatch.
         res_nan = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-nan", triage_input={"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": float("nan"), "stall_after_s": 300}, pack_path=active_pack, wait=True)
-        self.assertEqual((res_nan["state_classification"], res_nan["next_owner"]), ("unknown", "Neon"))
-        self.assertEqual(len(calls), 4)
-        with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
-            invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-inf", triage_input={"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": float("inf")}, pack_path=active_pack, wait=True)
+        self.assertEqual((res_nan["state_classification"], res_nan["next_owner"], len(calls)), ("unknown", "Neon", 2))
+        for bad_s in (float("inf"), None):
+            with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
+                invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-bad-s", triage_input={"job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": bad_s}, pack_path=active_pack, wait=True)
+        self.assertEqual(len(calls), 2)
+
+        # 7. Optional explanation failure (failed status OR exception) -> preserves ok=False/state="failed" AND keeps verified verdict!
+        res_fail = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-fail", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
+        self.assertEqual((res_fail["ok"], res_fail["state"], res_fail["error"], res_fail["explanation_ok"], res_fail["explanation_error"], res_fail["verdict_ok"], res_fail["state_classification"], res_fail["next_owner"]), (False, "failed", "unavailable", False, "unavailable", True, "stalled", "Neon"))
+        res_exc = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-exc", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
+        self.assertEqual((res_exc["ok"], res_exc["state"], res_exc["explanation_ok"], res_exc["verdict_ok"], res_exc["state_classification"], res_exc["next_owner"]), (False, "failed", False, True, "stalled", "Neon"))
+        self.assertIn("broker_unavailable", res_exc["explanation_error"])
         self.assertEqual(len(calls), 4)
