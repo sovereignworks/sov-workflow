@@ -178,16 +178,25 @@ class TestHQOpsCallableRole(unittest.TestCase):
         dup_pending = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False, include_explanation=True)
         self.assertTrue(dup_pending["duplicate"])
         self.assertEqual(len(calls), calls_before_dup)
+        dup_started = threading.Event()
         dup_wait_result: list[dict[str, Any]] = []
-        t_dup_wait = threading.Thread(
-            target=lambda: dup_wait_result.append(
+
+        def _run_dup_wait() -> None:
+            dup_started.set()
+            dup_wait_result.append(
                 invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
             )
-        )
+
+        t_dup_wait = threading.Thread(target=_run_dup_wait)
         t_dup_wait.start()
+        self.assertTrue(dup_started.wait(timeout=2.0))
         time.sleep(0.05)
+        t0 = time.monotonic()
         indep = invoke_hq_ops_triage(caller="hq_caller", request_id="req-indep-while-dup-waiting", triage_input=stalled_in, pack_path=active_pack, wait=False)
+        elapsed = time.monotonic() - t0
         self.assertTrue(indep["accepted"] and not indep["duplicate"])
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(t_dup_wait.is_alive())
         with self.assertRaisesRegex(RuntimeError, "idempotency_conflict"):
             invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input={**stalled_in, "progress_age_s": 500}, pack_path=active_pack, wait=False, include_explanation=True)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
