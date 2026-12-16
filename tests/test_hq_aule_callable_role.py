@@ -1,4 +1,4 @@
-"""Deterministic DBOS + simulated-broker tests for opt-in hq_aule / ops_triage.v1 callable role."""
+"""Deterministic DBOS + simulated-broker tests for portable HQ Operations (hq_ops / ops_triage.v1) callable role."""
 from __future__ import annotations
 
 import json
@@ -15,50 +15,64 @@ from sov_workflow.specialist_roles import (
     configure_specialist_caller,
     evaluate_ops_triage_rules,
     get_specialist_result,
-    invoke_hq_aule_triage,
-    load_hq_aule_pack,
+    invoke_hq_ops_triage,
+    load_hq_ops_pack,
     validate_ops_triage_input,
 )
 
-FIXTURES_DIR = Path(__file__).resolve().parent.parent / "docs" / "hq_aule_fixtures"
+FIXTURES_DIR = Path(__file__).resolve().parent.parent / "docs" / "hq_ops_fixtures"
+M1_EXPECTED_SHA = "feaee3f89949e7ce959400827896ff252d55f6e4a2271b5d7088aedbf9c5b9bf"
+M2_EXPECTED_SHA = "04d2312beb44970c3c36ae621ccfcd22269e800173ad38820a41597a8aa1a81e"
 
 
-class TestHQAuleCallableRole(unittest.TestCase):
+class TestHQOpsCallableRole(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.tmp.name) / "hq_aule_dbos.sqlite"
+        self.db_path = Path(self.tmp.name) / "hq_ops_dbos.sqlite"
         self.dsn = f"sqlite:///{self.db_path}"
-        self.runtime = launch_service_dbos("sov-hq-aule-test", dsn=self.dsn, schema="wf_hq_aule", app_version="hq-v1")
+        self.runtime = launch_service_dbos("sov-hq-ops-test", dsn=self.dsn, schema="wf_hq_ops", app_version="hq-v1")
 
     def tearDown(self) -> None:
         configure_specialist_caller(None)
         self.runtime.shutdown()
         self.tmp.cleanup()
 
-    def test_ops_triage_rules_and_pack_validation(self) -> None:
-        p1 = load_hq_aule_pack(FIXTURES_DIR / "hq_aule_ops_triage_m1.json")
-        p2 = load_hq_aule_pack(FIXTURES_DIR / "hq_aule_ops_triage_m2.json")
-        self.assertEqual((p1["role_id"], p1["skill_version"], p1["memory_revision"], p1["scheduler_owner"]), ("hq_aule", "ops_triage.v1", "m1", "HQ"))
-        self.assertEqual((p2["memory_revision"], p2["scheduler_owner"]), ("m2", "Neon"))
-        self.assertNotEqual(p1["memory_digest"], p2["memory_digest"])
-        self.assertNotEqual(p1["spec"].policy_digest(), p2["spec"].policy_digest())
+    def test_verified_hq_ops_pack_digests_and_exact_triage_rules(self) -> None:
+        p1 = load_hq_ops_pack(FIXTURES_DIR / "hq_ops_triage_m1.json")
+        p2 = load_hq_ops_pack(FIXTURES_DIR / "hq_ops_triage_m2.json")
+        self.assertEqual(p1["pack_sha256"], M1_EXPECTED_SHA)
+        self.assertEqual(p2["pack_sha256"], M2_EXPECTED_SHA)
+        self.assertEqual((p1["role_id"], p1["display_name"], p1["legacy_role_ids"], p1["memory_id"], p1["memory_revision"], p1["scheduler_owner"], p1["evidence_refs"]), ("hq_ops", "HQ Operations", ["hq_aule"], "m1", "1", "HQ", ["synthetic:decision-0001"]))
+        self.assertEqual((p2["role_id"], p2["memory_id"], p2["memory_revision"], p2["scheduler_owner"], p2["evidence_refs"]), ("hq_ops", "m2", "1", "Neon", ["synthetic:decision-0002"]))
 
+        # Verify exact classification + next_owner rules (progressing -> job owner; stalled/unknown -> scheduler_owner).
         cases = [
-            ({"job_id": "j-1", "owner": "scheduler", "heartbeat_age_s": 12, "progress_age_s": 420}, "stalled"),
-            ({"job_id": "j-2", "owner": "scheduler", "heartbeat_age_s": 60, "progress_age_s": 301}, "stalled"),
-            ({"job_id": "j-3", "owner": "scheduler", "heartbeat_age_s": 61, "progress_age_s": 420}, "unknown"),
-            ({"job_id": "j-4", "owner": "scheduler", "heartbeat_age_s": None, "progress_age_s": 420}, "unknown"),
-            ({"job_id": "j-5", "owner": "scheduler", "heartbeat_age_s": 10, "progress_age_s": None}, "unknown"),
-            ({"job_id": "j-6", "owner": "scheduler", "heartbeat_age_s": 10, "progress_age_s": 300}, "progressing"),
+            ({"job_id": "j-1", "owner": "worker-7", "heartbeat_age_s": 12, "progress_age_s": 420}, "stalled", "HQ"),
+            ({"job_id": "j-2", "owner": "worker-7", "heartbeat_age_s": 60, "progress_age_s": 301}, "stalled", "HQ"),
+            ({"job_id": "j-3", "owner": "worker-7", "heartbeat_age_s": 61, "progress_age_s": 420}, "unknown", "HQ"),
+            ({"job_id": "j-4", "owner": "worker-7", "heartbeat_age_s": None, "progress_age_s": 420}, "unknown", "HQ"),
+            ({"job_id": "j-5", "owner": "worker-7", "heartbeat_age_s": -5, "progress_age_s": 420}, "unknown", "HQ"),
+            ({"job_id": "j-6", "owner": "worker-7", "heartbeat_age_s": True, "progress_age_s": 420}, "unknown", "HQ"),
+            ({"job_id": "j-7", "owner": "worker-7", "heartbeat_age_s": "bad", "progress_age_s": 420}, "unknown", "HQ"),
+            ({"job_id": "j-8", "owner": "worker-7", "heartbeat_age_s": float("nan"), "progress_age_s": 420}, "unknown", "HQ"),
+            ({"job_id": "j-9", "owner": "worker-7", "heartbeat_age_s": 10, "progress_age_s": None}, "unknown", "HQ"),
+            ({"job_id": "j-10", "owner": "worker-7", "heartbeat_age_s": 10, "progress_age_s": -1}, "unknown", "HQ"),
+            ({"job_id": "j-11", "owner": "worker-7", "heartbeat_age_s": 10, "progress_age_s": 300}, "progressing", "worker-7"),
         ]
-        for raw, expected in cases:
+        for raw, exp_state, exp_owner in cases:
             v = evaluate_ops_triage_rules(validate_ops_triage_input(raw), scheduler_owner="HQ")
-            self.assertEqual((v["status"], v["next_action_owner"], v["no_autonomous_actions"]), (expected, "HQ", True))
+            self.assertEqual((v["state"], v["next_owner"], v["no_autonomous_actions"]), (exp_state, exp_owner, True), raw)
 
+        # Invalid stall_after_s MUST refuse (not coerce to unknown).
+        for bad_stall in (0, -10, True, False, float("inf"), float("nan"), "300"):
+            with self.assertRaisesRegex(ValueError, "invalid_triage_field:stall_after_s"):
+                validate_ops_triage_input({"job_id": "j-s", "owner": "w", "heartbeat_age_s": 5, "progress_age_s": 10, "stall_after_s": bad_stall})
+
+        # Caller override fields MUST refuse.
         with self.assertRaisesRegex(ValueError, "unexpected_triage_fields"):
-            validate_ops_triage_input({"job_id": "j-bad", "owner": "scheduler", "heartbeat_age_s": 5, "progress_age_s": 10, "scheduler_owner": "attacker"})
+            validate_ops_triage_input({"job_id": "j-bad", "owner": "w", "heartbeat_age_s": 5, "progress_age_s": 10, "scheduler_owner": "attacker"})
 
-    def test_detached_submit_duplicate_conflict_principal_isolation_and_m1_to_m2_restart(self) -> None:
+    def test_deterministic_verdict_overrides_disagreeing_model_prose_detached_and_m1_to_m2_cold_restart(self) -> None:
         calls: list[dict[str, Any]] = []
         started = threading.Event()
         release = threading.Event()
@@ -71,39 +85,35 @@ class TestHQAuleCallableRole(unittest.TestCase):
             if req["request_id"] == "req-m1":
                 started.set()
                 release.wait(timeout=5.0)
+                # Deliberately return WRONG disagreeing model prose to prove deterministic DBOS verdict stands!
+                wrong = {"state": "progressing", "next_owner": "wrong_actor", "reason": "Model prose mistakenly disagreed."}
+                return {"state": "done", "call_id": f"call-{len(calls)}", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": json.dumps(wrong), "attestation": {"id": f"call-{len(calls)}", "family": "local", "state": "done"}}
             verdict = evaluate_ops_triage_rules(req["triage_input"], scheduler_owner=req["scheduler_owner"])
-            ans = {
-                **verdict,
-                "skill_version": req["skill_version"],
-                "memory_id": req["memory_id"],
-                "memory_revision": req["memory_revision"],
-                "evidence_refs": req["evidence_refs"],
-            }
+            ans = {**verdict, "skill_version": req["skill_version"], "memory_id": req["memory_id"], "memory_revision": req["memory_revision"], "evidence_refs": req["evidence_refs"]}
             return {"state": "done", "call_id": f"call-{len(calls)}", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": json.dumps(ans), "attestation": {"id": f"call-{len(calls)}", "family": "local", "state": "done"}}
 
         configure_specialist_caller(fake_broker)
         active_pack = Path(self.tmp.name) / "active_pack.json"
-        active_pack.write_text((FIXTURES_DIR / "hq_aule_ops_triage_m1.json").read_text(encoding="utf-8"), encoding="utf-8")
-        stalled_in = {"job_id": "sched-99", "owner": "scheduler", "heartbeat_age_s": 15, "progress_age_s": 420, "stall_after_s": 300}
+        active_pack.write_text((FIXTURES_DIR / "hq_ops_triage_m1.json").read_text(encoding="utf-8"), encoding="utf-8")
+        stalled_in = {"job_id": "sched-99", "owner": "worker-alpha", "heartbeat_age_s": 15, "progress_age_s": 420, "stall_after_s": 300}
 
-        # 1. Detached non-blocking submit returns PENDING immediately before broker completes.
-        sub = invoke_hq_aule_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False)
-        self.assertTrue(sub["accepted"])
-        self.assertFalse(sub["completed"])
-        self.assertEqual((sub["memory_revision"], sub["scheduler_owner"]), ("m1", "HQ"))
+        # 1. Detached non-blocking submit returns durable workflow_id BEFORE completion.
+        sub = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False)
+        self.assertTrue(sub["accepted"] and not sub["completed"])
+        self.assertEqual((sub["role_id"], sub["memory_id"], sub["scheduler_owner"], sub["pack_sha256"]), ("hq_ops", "m1", "HQ", M1_EXPECTED_SHA))
         wf_m1 = sub["workflow_id"]
         self.assertTrue(started.wait(timeout=3.0))
 
-        # 2. In-flight duplicate replay returns PENDING with ZERO extra broker calls; changed payload & other caller denied!
-        dup_pending = invoke_hq_aule_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False)
+        # 2. In-flight duplicate -> 0 extra calls; changed payload & other caller denied.
+        dup_pending = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False)
         self.assertTrue(dup_pending["duplicate"])
         self.assertEqual(len(calls), 1)
         with self.assertRaisesRegex(RuntimeError, "idempotency_conflict"):
-            invoke_hq_aule_triage(caller="hq_caller", request_id="req-m1", triage_input={**stalled_in, "progress_age_s": 500}, pack_path=active_pack, wait=False)
+            invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input={**stalled_in, "progress_age_s": 500}, pack_path=active_pack, wait=False)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
             get_specialist_result(wf_m1, caller="other_caller")
 
-        # 3. Release broker, poll until completed, verify immutable m1 result + duplicate replay after completion.
+        # 3. Release broker -> model prose disagreed, yet deterministic verdict (stalled / HQ) STANDS!
         release.set()
         res_m1: dict[str, Any] = {}
         for _ in range(50):
@@ -112,28 +122,32 @@ class TestHQAuleCallableRole(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertTrue(res_m1.get("completed") and res_m1.get("ok"))
-        self.assertEqual((res_m1["memory_revision"], res_m1["scheduler_owner"], res_m1["no_autonomous_actions"]), ("m1", "HQ", True))
-        self.assertEqual(json.loads(res_m1["answer"])["status"], "stalled")
-        self.assertEqual(json.loads(res_m1["answer"])["next_action_owner"], "HQ")
-        dup_done = invoke_hq_aule_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True)
+        self.assertEqual((res_m1["state_classification"], res_m1["next_owner"], res_m1["model_prose_agreed"], res_m1["no_autonomous_actions"]), ("stalled", "HQ", False, True))
+        self.assertEqual(res_m1["triage_verdict"]["memory_id"], "m1")
+        self.assertEqual(res_m1["triage_verdict"]["evidence_refs"], ["synthetic:decision-0001"])
+        self.assertEqual(res_m1["model_disagreement"]["model_next_owner"], "wrong_actor")
+
+        # 4. Duplicate replay after completion -> frozen m1 returned, 0 extra calls; other caller denied.
+        dup_done = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True)
         self.assertTrue(dup_done["duplicate"])
         self.assertEqual(len(calls), 1)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
             get_specialist_result(wf_m1, caller="other_caller")
 
-        # 4. Restart DBOS with approved m2 pack superseding m1 -> new request uses m2, prior result retains m1!
+        # 5. Cold DBOS restart with verified m2 pack -> prior result retains m1 (HQ), new request uses m2 (Neon), progressing -> job owner!
         self.runtime.shutdown()
-        active_pack.write_text((FIXTURES_DIR / "hq_aule_ops_triage_m2.json").read_text(encoding="utf-8"), encoding="utf-8")
-        self.runtime = launch_service_dbos("sov-hq-aule-test", dsn=self.dsn, schema="wf_hq_aule", app_version="hq-v1")
+        active_pack.write_text((FIXTURES_DIR / "hq_ops_triage_m2.json").read_text(encoding="utf-8"), encoding="utf-8")
+        self.runtime = launch_service_dbos("sov-hq-ops-test", dsn=self.dsn, schema="wf_hq_ops", app_version="hq-v1")
         configure_specialist_caller(fake_broker)
 
-        prior_after_restart = get_specialist_result(wf_m1, caller="hq_caller")
-        self.assertEqual((prior_after_restart["memory_revision"], prior_after_restart["scheduler_owner"]), ("m1", "HQ"))
-        self.assertEqual(json.loads(prior_after_restart["answer"])["next_action_owner"], "HQ")
+        prior_cold = get_specialist_result(wf_m1, caller="hq_caller")
+        self.assertEqual((prior_cold["memory_id"], prior_cold["scheduler_owner"], prior_cold["next_owner"], prior_cold["pack_sha256"]), ("m1", "HQ", "HQ", M1_EXPECTED_SHA))
         self.assertEqual(len(calls), 1)
 
-        res_m2 = invoke_hq_aule_triage(caller="hq_caller", request_id="req-m2", triage_input=stalled_in, pack_path=active_pack, wait=True)
-        self.assertTrue(res_m2["ok"] and not res_m2["duplicate"])
-        self.assertEqual((res_m2["memory_revision"], res_m2["scheduler_owner"]), ("m2", "Neon"))
-        self.assertEqual(json.loads(res_m2["answer"])["next_action_owner"], "Neon")
+        res_m2 = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2", triage_input=stalled_in, pack_path=active_pack, wait=True)
+        self.assertEqual((res_m2["memory_id"], res_m2["scheduler_owner"], res_m2["state_classification"], res_m2["next_owner"], res_m2["pack_sha256"], res_m2["model_prose_agreed"]), ("m2", "Neon", "stalled", "Neon", M2_EXPECTED_SHA, True))
         self.assertEqual(len(calls), 2)
+
+        res_prog = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m2-prog", triage_input={"job_id": "sched-100", "owner": "worker-beta", "heartbeat_age_s": 10, "progress_age_s": 120, "stall_after_s": 300}, pack_path=active_pack, wait=True)
+        self.assertEqual((res_prog["state_classification"], res_prog["next_owner"]), ("progressing", "worker-beta"))
+        self.assertEqual(len(calls), 3)

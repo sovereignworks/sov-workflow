@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,11 +15,19 @@ from dbos import DBOS, SetWorkflowID
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 _SAFE_READ_ONLY_TOOLS = frozenset({"read_file", "grep_search", "list_dir", "git_log"})
 _EXECUTION_MODES = frozenset({"tool_free", "enforced_subset"})
+HQ_OPS_ROLE_ID = "hq_ops"
+HQ_OPS_DISPLAY_NAME = "HQ Operations"
 HQ_AULE_ROLE_ID = "hq_aule"
 HQ_AULE_SKILL_VERSION = "ops_triage.v1"
+HQ_OPS_PACK_FORMAT = "hq_ops.pack.v1"
 HQ_AULE_LOCAL_SELECTOR: dict[str, str] = {"client": "local", "family": "local", "model": "qwen4-35b-a3b"}
 _TRIAGE_KEYS = frozenset({"job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s"})
 _PACK_REQUIRED_KEYS = frozenset({"role_id", "skill_version", "instructions", "memory_id", "memory_revision", "scheduler_owner", "evidence_refs"})
+_RESULT_META_KEYS = (
+    "display_name", "legacy_role_ids", "pack_format", "pack_sha256",
+    "memory_id", "memory_revision", "scheduler_owner", "memory_digest",
+    "evidence_refs", "triage_input", "no_autonomous_actions",
+)
 
 SpecialistBrokerFn = Callable[[dict[str, Any]], dict[str, Any]]
 _broker_caller: SpecialistBrokerFn | None = None
@@ -258,7 +267,7 @@ def _pending_summary(req: dict[str, Any], *, state: str = "PENDING") -> dict[str
         "selected_alias": req["selected_alias"],
         "evidence_bundle_sha256": req["evidence_bundle_sha256"],
     }
-    for key in ("memory_id", "memory_revision", "scheduler_owner", "memory_digest", "evidence_refs", "no_autonomous_actions"):
+    for key in _RESULT_META_KEYS:
         if key in req:
             out[key] = req[key]
     return out
@@ -345,16 +354,59 @@ def _call_specialist_broker_step(request: dict[str, Any]) -> dict[str, Any]:
         "evidence": evidence,
         "attestation": dict(raw.get("attestation") or {}),
     }
-    for key in ("memory_id", "memory_revision", "scheduler_owner", "memory_digest", "evidence_refs", "triage_input", "no_autonomous_actions"):
+    for key in _RESULT_META_KEYS:
         if key in request:
             res[key] = request[key]
     return res
 
 
+def _parse_model_json_obj(text: str) -> dict[str, Any] | None:
+    raw = (text or "").strip()
+    if "{" not in raw:
+        return None
+    dec, pos, last = json.JSONDecoder(), 0, None
+    while (idx := raw.find("{", pos)) != -1:
+        try:
+            obj, end = dec.raw_decode(raw, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            last = obj
+        pos = max(end, idx + 1)
+    return last
+
+
+def _reconcile_deterministic_triage(request: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Ensure deterministic classification & approved-memory owner ALWAYS stand even if model prose disagrees."""
+    auth_verdict = request.get("deterministic_triage")
+    if not isinstance(auth_verdict, dict):
+        return result
+    parsed = _parse_model_json_obj(str(result.get("answer") or ""))
+    model_state = str((parsed or {}).get("state") or (parsed or {}).get("status") or "").strip().lower() or None
+    model_owner = str((parsed or {}).get("next_owner") or (parsed or {}).get("next_action_owner") or "").strip() or None
+    agreed = model_state == auth_verdict["state"] and model_owner == auth_verdict["next_owner"]
+    disagreement = None if agreed else {
+        "authoritative_state": auth_verdict["state"], "model_state": model_state,
+        "authoritative_next_owner": auth_verdict["next_owner"], "model_next_owner": model_owner,
+    }
+    return {
+        **result,
+        "ok": True,
+        "triage_verdict": dict(auth_verdict),
+        "state_classification": auth_verdict["state"],
+        "next_owner": auth_verdict["next_owner"],
+        "model_prose_agreed": agreed,
+        "model_disagreement": disagreement,
+        "no_autonomous_actions": True,
+    }
+
+
 @DBOS.workflow()
 def _specialist_role_workflow(request: dict[str, Any]) -> dict[str, Any]:
     DBOS.set_event("specialist_meta", {"role_id": request["role_id"], "skill_version": request["skill_version"], "policy_digest": request["policy_digest"], "caller": request["caller"], "request_hash": request["request_hash"]})
-    result = _call_specialist_broker_step(request)
+    raw_result = _call_specialist_broker_step(request)
+    result = _reconcile_deterministic_triage(request, raw_result)
     DBOS.set_event("specialist_state", {"state": result["state"], "call_id": result["call_id"]})
     return result
 
@@ -451,33 +503,82 @@ def _normalize_pack_evidence(raw_refs: Any, memory_revision: str) -> tuple[list[
     return bundle, ref_ids
 
 
-def load_hq_aule_pack(pack_path: Path | str) -> dict[str, Any]:
-    """Load and validate an approved versioned HQ-Aule skill + persistent memory snapshot from disk."""
-    raw = json.loads(Path(pack_path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("invalid_hq_aule_pack_json")
+def _parse_v1_hq_ops_pack(raw: dict[str, Any]) -> dict[str, Any]:
+    skill = raw.get("skill")
+    snaps = raw.get("memory_snapshot")
+    if not (isinstance(skill, dict) and isinstance(snaps, list) and len(snaps) == 1 and isinstance(snaps[0], dict)):
+        raise ValueError("invalid_hq_ops_pack_v1_structure")
+    role_id = str(raw.get("role_id") or "").strip()
+    display_name = str(raw.get("display_name") or HQ_OPS_DISPLAY_NAME).strip()
+    legacy_ids = [str(x).strip() for x in (raw.get("legacy_role_ids") or []) if str(x).strip()]
+    skill_ver = str(skill.get("skill_version") or "").strip()
+    instructions = str(skill.get("instructions") or "").strip()
+    hb_cur = float(skill.get("heartbeat_current_s", 60))
+    stall_def = float(skill.get("stall_after_s_default", 300))
+    mem = snaps[0]
+    mem_id = str(mem.get("memory_id") or "").strip()
+    mem_rev_raw = mem.get("revision")
+    mem_rev = str(mem_rev_raw).strip() if mem_rev_raw is not None else ""
+    content = mem.get("content")
+    sched_owner = str(content.get("scheduler_owner") or "").strip() if isinstance(content, dict) else ""
+    if role_id != HQ_OPS_ROLE_ID or skill_ver != HQ_AULE_SKILL_VERSION:
+        raise ValueError("hq_ops_pack_role_or_skill_mismatch")
+    if not (_ID_RE.fullmatch(mem_id) and _ID_RE.fullmatch(mem_rev) and sched_owner and instructions):
+        raise ValueError("invalid_hq_ops_pack_metadata")
+    bundle, ref_ids = _normalize_pack_evidence(mem.get("evidence_refs"), mem_rev)
+    return {
+        "role_id": role_id, "display_name": display_name, "legacy_role_ids": legacy_ids,
+        "pack_format": HQ_OPS_PACK_FORMAT, "skill_version": skill_ver, "instructions": instructions,
+        "heartbeat_current_s": hb_cur, "stall_after_s_default": stall_def,
+        "memory_id": mem_id, "memory_revision": mem_rev, "scheduler_owner": sched_owner,
+        "evidence_refs": ref_ids, "host_evidence": bundle,
+    }
+
+
+def _parse_legacy_hq_aule_pack(raw: dict[str, Any]) -> dict[str, Any]:
     missing = sorted(_PACK_REQUIRED_KEYS - set(raw))
     if missing:
         raise ValueError(f"missing_hq_aule_pack_fields:{','.join(missing)}")
-    if str(raw["role_id"]).strip() != HQ_AULE_ROLE_ID or str(raw["skill_version"]).strip() != HQ_AULE_SKILL_VERSION:
+    role_id = str(raw["role_id"]).strip()
+    if role_id not in (HQ_OPS_ROLE_ID, HQ_AULE_ROLE_ID) or str(raw["skill_version"]).strip() != HQ_AULE_SKILL_VERSION:
         raise ValueError("hq_aule_pack_role_or_skill_mismatch")
     mem_id, mem_rev = str(raw["memory_id"]).strip(), str(raw["memory_revision"]).strip()
     sched_owner, instructions = str(raw["scheduler_owner"]).strip(), str(raw["instructions"]).strip()
     if not (_ID_RE.fullmatch(mem_id) and _ID_RE.fullmatch(mem_rev) and sched_owner and instructions):
         raise ValueError("invalid_hq_aule_pack_metadata")
     bundle, ref_ids = _normalize_pack_evidence(raw["evidence_refs"], mem_rev)
-    mem_blob = {"role_id": HQ_AULE_ROLE_ID, "memory_id": mem_id, "memory_revision": mem_rev, "scheduler_owner": sched_owner, "evidence_refs": ref_ids}
+    return {
+        "role_id": role_id, "display_name": HQ_OPS_DISPLAY_NAME, "legacy_role_ids": [HQ_AULE_ROLE_ID],
+        "pack_format": "legacy_flat", "skill_version": HQ_AULE_SKILL_VERSION, "instructions": instructions,
+        "heartbeat_current_s": 60.0, "stall_after_s_default": 300.0,
+        "memory_id": mem_id, "memory_revision": mem_rev, "scheduler_owner": sched_owner,
+        "evidence_refs": ref_ids, "host_evidence": bundle,
+    }
+
+
+def load_hq_ops_pack(pack_path: Path | str) -> dict[str, Any]:
+    """Load and validate an approved versioned HQ Operations (hq_ops.pack.v1 or legacy hq_aule) pack + memory snapshot."""
+    raw = json.loads(Path(pack_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_hq_ops_pack_json")
+    pack_sha256 = hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    parsed = _parse_v1_hq_ops_pack(raw) if raw.get("format") == HQ_OPS_PACK_FORMAT else _parse_legacy_hq_aule_pack(raw)
+    mem_blob = {
+        "role_id": parsed["role_id"], "memory_id": parsed["memory_id"], "memory_revision": parsed["memory_revision"],
+        "scheduler_owner": parsed["scheduler_owner"], "evidence_refs": parsed["evidence_refs"], "pack_sha256": pack_sha256,
+    }
     mem_digest = hashlib.sha256(json.dumps(mem_blob, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     pinned_instructions = (
-        f"{instructions}\n"
-        f"APPROVED_MEMORY_SNAPSHOT: memory_id={mem_id} memory_revision={mem_rev} scheduler_owner={sched_owner} evidence_refs={','.join(ref_ids)}.\n"
-        "ADVISORY ONLY: no autonomous actions. Reply ONLY with JSON containing: "
-        '{"status":"stalled|unknown|progressing","next_action_owner":"...","skill_version":"ops_triage.v1",'
+        f"{parsed['instructions']}\n"
+        f"APPROVED_MEMORY_SNAPSHOT: memory_id={parsed['memory_id']} memory_revision={parsed['memory_revision']} "
+        f"scheduler_owner={parsed['scheduler_owner']} evidence_refs={','.join(parsed['evidence_refs'])}.\n"
+        "ADVISORY ONLY: recommend only; take no action. Reply ONLY with JSON containing: "
+        '{"state":"stalled|unknown|progressing","next_owner":"...","skill_version":"ops_triage.v1",'
         '"memory_id":"...","memory_revision":"...","evidence_refs":[...],"no_autonomous_actions":true,"reason":"..."}.'
     )
     spec = SpecialistRoleSpec(
-        role_id=HQ_AULE_ROLE_ID,
-        skill_version=HQ_AULE_SKILL_VERSION,
+        role_id=parsed["role_id"],
+        skill_version=parsed["skill_version"],
         allowed_aliases=("local_only",),
         execution_mode="tool_free",
         allowed_tools=(),
@@ -486,23 +587,21 @@ def load_hq_aule_pack(pack_path: Path | str) -> dict[str, Any]:
         policy_rules=(("bash", "deny"), ("write_file", "deny"), ("edit_file", "deny")),
         alias_selectors=(("local_only", tuple(sorted(HQ_AULE_LOCAL_SELECTOR.items()))),),
     )
-    return {
-        "role_id": HQ_AULE_ROLE_ID, "skill_version": HQ_AULE_SKILL_VERSION, "memory_id": mem_id,
-        "memory_revision": mem_rev, "scheduler_owner": sched_owner, "memory_digest": mem_digest,
-        "evidence_refs": ref_ids, "host_evidence": bundle, "spec": spec,
-    }
+    return {**parsed, "pack_sha256": pack_sha256, "memory_digest": mem_digest, "spec": spec}
 
 
-def _opt_nonneg_number(val: Any, name: str) -> float | None:
-    if val is None:
+load_hq_aule_pack = load_hq_ops_pack
+
+
+def _valid_finite_nonneg(val: Any) -> float | None:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) < 0:
-        raise ValueError(f"invalid_triage_field:{name}")
-    return float(val)
+    fval = float(val)
+    return fval if (math.isfinite(fval) and fval >= 0.0) else None
 
 
-def validate_ops_triage_input(raw: dict[str, Any]) -> dict[str, Any]:
-    """Validate bounded synthetic ops_triage.v1 input fields (forbids caller skill/memory overrides)."""
+def validate_ops_triage_input(raw: dict[str, Any], *, stall_after_default: float = 300.0) -> dict[str, Any]:
+    """Validate bounded synthetic ops_triage.v1 input; invalid heartbeat/progress yields unknown, invalid stall_after_s refuses."""
     if not isinstance(raw, dict):
         raise ValueError("invalid_triage_input")
     if extra := sorted(set(raw) - _TRIAGE_KEYS):
@@ -510,27 +609,44 @@ def validate_ops_triage_input(raw: dict[str, Any]) -> dict[str, Any]:
     job_id, owner = str(raw.get("job_id") or "").strip(), str(raw.get("owner") or "").strip()
     if not _ID_RE.fullmatch(job_id) or not owner or len(owner) > 64:
         raise ValueError("invalid_triage_job_or_owner")
-    hb = _opt_nonneg_number(raw.get("heartbeat_age_s"), "heartbeat_age_s")
-    prog = _opt_nonneg_number(raw.get("progress_age_s"), "progress_age_s")
-    stall_raw = raw.get("stall_after_s", 300)
-    if isinstance(stall_raw, bool) or not isinstance(stall_raw, (int, float)) or float(stall_raw) <= 0:
+    stall_raw = raw.get("stall_after_s", stall_after_default)
+    if stall_raw is None:
+        stall_raw = stall_after_default
+    if isinstance(stall_raw, bool) or not isinstance(stall_raw, (int, float)) or not math.isfinite(float(stall_raw)) or float(stall_raw) <= 0.0:
         raise ValueError("invalid_triage_field:stall_after_s")
-    return {"job_id": job_id, "owner": owner, "heartbeat_age_s": hb, "progress_age_s": prog, "stall_after_s": float(stall_raw)}
+    return {
+        "job_id": job_id,
+        "owner": owner,
+        "heartbeat_age_s": _valid_finite_nonneg(raw.get("heartbeat_age_s")),
+        "progress_age_s": _valid_finite_nonneg(raw.get("progress_age_s")),
+        "stall_after_s": float(stall_raw),
+    }
 
 
-def evaluate_ops_triage_rules(triage_input: dict[str, Any], *, scheduler_owner: str) -> dict[str, Any]:
-    """Deterministic reference triage verdict matching ops_triage.v1 rules."""
-    hb, prog, stall = triage_input["heartbeat_age_s"], triage_input["progress_age_s"], float(triage_input["stall_after_s"])
-    if hb is None or hb > 60.0 or prog is None:
-        status = "unknown"
+def evaluate_ops_triage_rules(
+    triage_input: dict[str, Any],
+    *,
+    scheduler_owner: str,
+    heartbeat_current_s: float = 60.0,
+) -> dict[str, Any]:
+    """Deterministic authoritative ops_triage.v1 verdict (progressing -> job owner; stalled/unknown -> scheduler_owner)."""
+    hb = _valid_finite_nonneg(triage_input.get("heartbeat_age_s"))
+    prog = _valid_finite_nonneg(triage_input.get("progress_age_s"))
+    stall = float(triage_input["stall_after_s"])
+    if hb is None or hb > heartbeat_current_s or prog is None:
+        state, next_owner = "unknown", scheduler_owner
     elif prog > stall:
-        status = "stalled"
+        state, next_owner = "stalled", scheduler_owner
     else:
-        status = "progressing"
-    return {"status": status, "next_action_owner": scheduler_owner, "no_autonomous_actions": True}
+        state, next_owner = "progressing", str(triage_input["owner"])
+    return {
+        "state": state, "status": state,
+        "next_owner": next_owner, "next_action_owner": next_owner,
+        "no_autonomous_actions": True,
+    }
 
 
-def invoke_hq_aule_triage(
+def invoke_hq_ops_triage(
     *,
     caller: str | None = None,
     request_id: str,
@@ -538,30 +654,45 @@ def invoke_hq_aule_triage(
     pack_path: Path | str,
     wait: bool = True,
 ) -> dict[str, Any]:
-    """Invoke opt-in host-pinned hq_aule/ops_triage.v1 loading approved pack + memory snapshot per job."""
-    pack = load_hq_aule_pack(pack_path)
-    clean_input = validate_ops_triage_input(triage_input)
+    """Invoke opt-in host-pinned HQ Operations (hq_ops / ops_triage.v1) loading approved pack + memory snapshot per job."""
+    pack = load_hq_ops_pack(pack_path)
+    clean_input = validate_ops_triage_input(triage_input, stall_after_default=float(pack["stall_after_s_default"]))
+    verdict = {
+        **evaluate_ops_triage_rules(clean_input, scheduler_owner=pack["scheduler_owner"], heartbeat_current_s=float(pack["heartbeat_current_s"])),
+        "skill_version": pack["skill_version"],
+        "memory_id": pack["memory_id"],
+        "memory_revision": pack["memory_revision"],
+        "evidence_refs": list(pack["evidence_refs"]),
+    }
     task = (
-        "Question: Is this worker stalled and who owns the next action?\n"
+        "Question: is this worker stalled, and who owns the next action?\n"
         f"SYNTHETIC_TASK_INPUT:\n{json.dumps(clean_input, sort_keys=True)}"
     )
     memory_meta = {
+        "display_name": pack["display_name"],
+        "legacy_role_ids": list(pack["legacy_role_ids"]),
+        "pack_format": pack["pack_format"],
+        "pack_sha256": pack["pack_sha256"],
         "memory_id": pack["memory_id"],
         "memory_revision": pack["memory_revision"],
         "scheduler_owner": pack["scheduler_owner"],
         "memory_digest": pack["memory_digest"],
         "evidence_refs": list(pack["evidence_refs"]),
         "triage_input": clean_input,
+        "deterministic_triage": verdict,
         "no_autonomous_actions": True,
     }
     return invoke_specialist_role(
         caller=caller,
-        role_id=HQ_AULE_ROLE_ID,
+        role_id=pack["role_id"],
         request_id=request_id,
         task=task,
         host_evidence=pack["host_evidence"],
         requested_alias="local_only",
-        roles={HQ_AULE_ROLE_ID: pack["spec"]},
+        roles={pack["role_id"]: pack["spec"]},
         wait=wait,
         memory_meta=memory_meta,
     )
+
+
+invoke_hq_aule_triage = invoke_hq_ops_triage
