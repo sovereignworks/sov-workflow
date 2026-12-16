@@ -173,11 +173,21 @@ class TestHQOpsCallableRole(unittest.TestCase):
                 break
             time.sleep(0.05)
 
-        # 2. In-flight duplicate -> 0 extra calls; changed payload & other caller denied.
+        # 2. In-flight duplicate -> 0 extra calls; changed payload & other caller denied; sync duplicate wait does NOT block unrelated requests!
         calls_before_dup = len(calls)
         dup_pending = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False, include_explanation=True)
         self.assertTrue(dup_pending["duplicate"])
         self.assertEqual(len(calls), calls_before_dup)
+        dup_wait_result: list[dict[str, Any]] = []
+        t_dup_wait = threading.Thread(
+            target=lambda: dup_wait_result.append(
+                invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
+            )
+        )
+        t_dup_wait.start()
+        time.sleep(0.05)
+        indep = invoke_hq_ops_triage(caller="hq_caller", request_id="req-indep-while-dup-waiting", triage_input=stalled_in, pack_path=active_pack, wait=False)
+        self.assertTrue(indep["accepted"] and not indep["duplicate"])
         with self.assertRaisesRegex(RuntimeError, "idempotency_conflict"):
             invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input={**stalled_in, "progress_age_s": 500}, pack_path=active_pack, wait=False, include_explanation=True)
         with self.assertRaisesRegex(PermissionError, "specialist_result_principal_mismatch"):
@@ -185,6 +195,9 @@ class TestHQOpsCallableRole(unittest.TestCase):
 
         # 3. Release broker -> model prose disagreed, yet deterministic verdict (stalled / HQ) STANDS!
         release.set()
+        t_dup_wait.join(timeout=5.0)
+        self.assertEqual(len(dup_wait_result), 1)
+        self.assertTrue(dup_wait_result[0]["duplicate"] and dup_wait_result[0]["completed"])
         res_m1: dict[str, Any] = {}
         for _ in range(50):
             res_m1 = get_specialist_result(wf_m1, caller="hq_caller")

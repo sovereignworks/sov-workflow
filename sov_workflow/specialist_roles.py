@@ -520,17 +520,19 @@ def _handle_existing_workflow(existing: Any, wf_id: str, req: dict[str, Any], *,
 
 def _start_or_attach_workflow(wf_id: str, req: dict[str, Any], *, wait: bool) -> dict[str, Any]:
     timeout_s = float(req["timeout_s"])
+    handle: Any = None
     with _submit_lock:
         existing = DBOS.get_workflow_status(wf_id)
-        if existing is not None:
-            return _handle_existing_workflow(existing, wf_id, req, wait=wait)
-        with SetWorkflowID(wf_id), SetWorkflowTimeout(timeout_s):
-            handle = DBOS.start_workflow(_specialist_role_workflow, req)
-        stored = _extract_stored_request(DBOS.get_workflow_status(wf_id))
-        if stored:
-            _assert_replay_matches(stored, req)
-        if not wait:
-            return {**_pending_summary(req), "duplicate": False}
+        if existing is None:
+            with SetWorkflowID(wf_id), SetWorkflowTimeout(timeout_s):
+                handle = DBOS.start_workflow(_specialist_role_workflow, req)
+            stored = _extract_stored_request(DBOS.get_workflow_status(wf_id))
+            if stored:
+                _assert_replay_matches(stored, req)
+            if not wait:
+                return {**_pending_summary(req), "duplicate": False}
+    if existing is not None:
+        return _handle_existing_workflow(existing, wf_id, req, wait=wait)
     result = dict(handle.get_result())
     _assert_replay_matches(result, req)
     return {**result, "completed": True, "duplicate": False}
