@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from dbos import DBOS
 
@@ -178,19 +179,29 @@ class TestHQOpsCallableRole(unittest.TestCase):
         dup_pending = invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=False, include_explanation=True)
         self.assertTrue(dup_pending["duplicate"])
         self.assertEqual(len(calls), calls_before_dup)
-        dup_started = threading.Event()
+        entering_wait = threading.Event()
         dup_wait_result: list[dict[str, Any]] = []
+        real_retrieve = DBOS.retrieve_workflow
 
-        def _run_dup_wait() -> None:
-            dup_started.set()
-            dup_wait_result.append(
-                invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
+        def _spy_retrieve(wid: str) -> Any:
+            h = real_retrieve(wid)
+            orig_get = h.get_result
+
+            def _wrapped_get() -> Any:
+                entering_wait.set()
+                return orig_get()
+
+            h.get_result = _wrapped_get  # type: ignore[method-assign]
+            return h
+
+        with patch.object(DBOS, "retrieve_workflow", side_effect=_spy_retrieve):
+            t_dup_wait = threading.Thread(
+                target=lambda: dup_wait_result.append(
+                    invoke_hq_ops_triage(caller="hq_caller", request_id="req-m1", triage_input=stalled_in, pack_path=active_pack, wait=True, include_explanation=True)
+                )
             )
-
-        t_dup_wait = threading.Thread(target=_run_dup_wait)
-        t_dup_wait.start()
-        self.assertTrue(dup_started.wait(timeout=2.0))
-        time.sleep(0.05)
+            t_dup_wait.start()
+            self.assertTrue(entering_wait.wait(timeout=2.0))
         t0 = time.monotonic()
         indep = invoke_hq_ops_triage(caller="hq_caller", request_id="req-indep-while-dup-waiting", triage_input=stalled_in, pack_path=active_pack, wait=False)
         elapsed = time.monotonic() - t0
