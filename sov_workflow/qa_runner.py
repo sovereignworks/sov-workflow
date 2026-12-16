@@ -331,8 +331,11 @@ def _extract_architect_decision(
 ) -> dict[str, Any] | None:
     rev = extra.get("review")
     if not isinstance(rev, dict):
-        ship = extra.get("ship")
-        rev = ship.get("repair_review") if isinstance(ship, dict) else None
+        for key in ("ship", "oracle"):
+            nested = extra.get(key)
+            if isinstance(nested, dict) and isinstance(nested.get("repair_review"), dict):
+                rev = nested["repair_review"]
+                break
     if not isinstance(rev, dict):
         return None
     if isinstance(rev.get("architect_decision"), dict):

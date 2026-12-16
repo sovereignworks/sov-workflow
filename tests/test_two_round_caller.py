@@ -26,13 +26,14 @@ class _StubGH:
 
 
 class _StubAgile:
-    def __init__(self, sid: str) -> None:
+    def __init__(self, sid: str, *, status: str = "ready") -> None:
         self.sid = sid
+        self.status = status
         self.pauses: list[tuple[str, str]] = []
 
     def rpc(self, op: str, **kw: Any) -> Any:
         if op == "list_sprint_stories":
-            return [{"id": self.sid, "title": "S01 Two-round caller test", "status": "ready"}]
+            return [{"id": self.sid, "title": "S01 Two-round caller test", "status": self.status}]
         if op == "lint_story":
             return {"ok": True}
         if op == "pause_sprint":
@@ -188,6 +189,59 @@ class TestTwoRoundCallerPropagation(unittest.TestCase):
         res = legacy_review(**kwargs)
         self.assertTrue(res["approved"])
         self.assertEqual(len(seen), 1)
+
+    def test_oracle_repair_review_architect_escalation_preserved_in_pause(self) -> None:
+        sid = "st-oracle-esc"
+        decision_payload = {
+            "next_owner": "architect",
+            "reason": "round_2_needs_more_work",
+            "task_key": f"sovereignworks/sov-canary:story:{sid}",
+            "head_sha": SHA2,
+            "stop_automatic_calls": True,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            agile = _StubAgile(sid, status="in_review")
+            gh = _StubGH()
+            ctx = qa_runner.QARuntimeContext(
+                repo_slug="sovereignworks/sov-canary",
+                owner="sovereignworks",
+                short="sov-canary",
+                mirror_dir=Path(td),
+                push_url="https://example.invalid/r.git",
+                enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
+                agent=object(),
+                reviewer_agent=object(),
+                agile=agile,
+                agile_reviewer=agile,
+                gh_builder=gh,
+                gh_reviewer=gh,
+                review_app_id=6105695,
+                ledger_path=Path(td) / "review_ledger.json",
+                enable_phase3_recovery=True,
+                verify_checks_fn=lambda *_a, **_kw: (True, []),
+                author_fn=lambda *_a, **_kw: {"ok": True, "pr_number": 8, "commit_sha": SHA2, "review_id": "rev-rep", "rounds": 1},
+                review_fn=lambda *_a, **_kw: {"ok": True, "approved": False, "reason": "round_2_needs_more_work", "stop_automatic_calls": True, "escalate_to_architect": True, "next_owner": "architect", "architect_decision": decision_payload, "seats": []},
+                ship_fn=lambda *_a, **_kw: {"ok": True, "delivered": True, "merge_sha": SHA1, "delivery_id": "del-1"},
+                oracle_fn=lambda *_a, **_kw: {"ok": False, "passed": False, "reason": "oracle_failed", "failed_checks": [{"name": "c1"}]},
+                classify_oracle_fn=lambda _r: ("app_defect", True, "failed_check"),
+                prior_delivery_fn=lambda *_a, **_kw: {"merge_sha": SHA1, "delivery_id": "del-1", "author_family": "google"},
+                recover_pr_fn=lambda *_a, **_kw: None,
+                program_code="CANARY",
+            )
+            qa_runner.set_qa_runtime(ctx)
+            DBOS.destroy(destroy_registry=False)
+            DBOS(config=DBOSConfig(name="qa-oracle-esc-test", system_database_url=f"sqlite:///{Path(td) / 'dbos.sqlite'}"))
+            DBOS.launch()
+            try:
+                res = qa_runner.run_sprint_workflow("CANARY", "sp-orc", max_story_attempts=2, has_uat=True)
+            finally:
+                DBOS.destroy(destroy_registry=False)
+
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["paused"])
+            self.assertEqual(res["blocker"]["next_owner"], "architect")
+            self.assertEqual(res["architect_decision"], decision_payload)
+            self.assertEqual(res["oracle"]["repair_review"]["architect_decision"], decision_payload)
 
 
 if __name__ == "__main__":
