@@ -52,7 +52,7 @@ _QA_CTX_DEFAULTS: dict[str, Any] = {
     "builder_github_token_file": None, "reviewer_github_token_file": None,
     "token_loader": None, "gh_client_factory": None, "program_code": "",
     "execution_mode": "autonomous_sprint", "stop_before_merge": False,
-    "enable_phase3_recovery": False,
+    "enable_phase3_recovery": False, "review_profile": "standard",
 }
 
 
@@ -205,19 +205,48 @@ def step_wait_ci(sha: str) -> dict[str, Any]:
     return {"ok": False, "status": "timeout", "detail": f"ci_timeout: CI check '{ctx.ci_check}' timed out"}
 
 
+def _review_call_kwargs(
+    ctx: QARuntimeContext,
+    *,
+    pr_number: int,
+    review_id: str | None,
+    task_key: str | None,
+    expected_head_sha: str | None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "repo_slug": ctx.repo_slug, "pr_number": pr_number, "enrolled": ctx.enrolled,
+        "gh": ctx.gh_reviewer, "agent": ctx.reviewer_agent, "agile": ctx.agile_reviewer,
+        "review_id": review_id, "reviewer_id": ctx.reviewer_id, "ledger_path": ctx.ledger_path,
+    }
+    try:
+        params = inspect.signature(ctx.review_fn).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params, has_varkw = {}, False
+    for name, val in (
+        ("task_key", task_key),
+        ("expected_head_sha", expected_head_sha),
+        ("review_profile", getattr(ctx, "review_profile", "standard")),
+    ):
+        if val is not None and (has_varkw or name in params):
+            kwargs[name] = val
+    return kwargs
+
+
 @DBOS.step()
-def step_review_pr(pr_number: int, review_id: str | None) -> dict[str, Any]:
+def step_review_pr(
+    pr_number: int,
+    review_id: str | None,
+    task_key: str | None = None,
+    expected_head_sha: str | None = None,
+) -> dict[str, Any]:
     ctx, rev = _require_ctx(), {}
+    kwargs = _review_call_kwargs(
+        ctx, pr_number=pr_number, review_id=review_id, task_key=task_key, expected_head_sha=expected_head_sha,
+    )
     for attempts in (1, 2):
-        rev = {
-            **ctx.review_fn(
-                repo_slug=ctx.repo_slug, pr_number=pr_number, enrolled=ctx.enrolled, gh=ctx.gh_reviewer,
-                agent=ctx.reviewer_agent, agile=ctx.agile_reviewer, review_id=review_id,
-                reviewer_id=ctx.reviewer_id, ledger_path=ctx.ledger_path,
-            ),
-            "review_attempts": attempts,
-        }
-        if rev.get("approved") or not rev.get("retryable"):
+        rev = {**ctx.review_fn(**kwargs), "review_attempts": attempts}
+        if rev.get("approved") or rev.get("stop_automatic_calls") or rev.get("escalate_to_architect") or not rev.get("retryable"):
             break
     return rev
 
@@ -297,6 +326,36 @@ def _author_step_or_reuse(
     return ("stop", auth, None, "missing_pr_number") if auth.get("pr_number") is None else (None, auth, int(auth["pr_number"]), "")
 
 
+def _extract_architect_decision(
+    ctx: QARuntimeContext, sid: str, reason: str, extra: dict[str, Any],
+) -> dict[str, Any] | None:
+    rev = extra.get("review")
+    if not isinstance(rev, dict):
+        ship = extra.get("ship")
+        rev = ship.get("repair_review") if isinstance(ship, dict) else None
+    if not isinstance(rev, dict):
+        return None
+    if isinstance(rev.get("architect_decision"), dict):
+        return dict(rev["architect_decision"])
+    if not (rev.get("stop_automatic_calls") or rev.get("escalate_to_architect")):
+        return None
+    return {
+        "next_owner": "architect",
+        "reason": str(rev.get("reason") or reason),
+        "task_key": str(rev.get("task_key") or f"{ctx.owner}/{ctx.short}:story:{sid}"),
+        "head_sha": rev.get("head_sha"),
+        "stop_automatic_calls": True,
+    }
+
+
+def _classify_review_outcome(rev: dict[str, Any]) -> tuple[str, str, int]:
+    calls = 0 if (rev.get("stop_automatic_calls") and not rev.get("seats")) else int(rev.get("review_attempts") or 1)
+    if rev.get("approved"):
+        return "approved", str(rev.get("reason") or "approved"), calls
+    outcome = "review_stop" if (rev.get("stop_automatic_calls") or rev.get("escalate_to_architect")) else "review_fail"
+    return outcome, str(rev.get("reason") or "changes_requested"), calls
+
+
 def _verify_and_review_pr(
     program_code: str, sprint_id: str, sid: str, pr_num: int, sha: str, review_id: str | None, tel: dict[str, Any],
 ) -> tuple[str, dict[str, Any] | None, str, dict[str, Any] | None]:
@@ -309,13 +368,16 @@ def _verify_and_review_pr(
     if not ci.get("ok"):
         is_to = ci.get("status") == "timeout" or (not ci.get("status") and str(ci.get("detail") or "").lower().startswith("ci_timeout:"))
         return ("ci_timeout", None, "ci_timeout", ci) if is_to else ("retry", None, str(ci.get("detail") or ""), None)
+    ctx = _require_ctx()
+    task_key = f"{ctx.owner}/{ctx.short}:story:{sid}"
     DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "review", "pr_number": pr_num})
     t0 = time.monotonic()
-    rev = step_review_pr(pr_num, review_id)
+    rev = step_review_pr(pr_num, review_id, task_key, sha)
     bump_phase(tel, "review", t0)
-    tel["model_calls"]["review"] += int(rev.get("review_attempts") or 1)
+    outcome, reason, calls = _classify_review_outcome(rev)
+    tel["model_calls"]["review"] += calls
     collect_stage_usage(tel, stage="review", items=rev.get("seats"))
-    return ("approved" if rev.get("approved") else "review_fail"), rev, str(rev.get("reason") or "changes_requested"), None
+    return outcome, rev, reason, None
 
 
 def _run_attempt_once(
@@ -349,13 +411,13 @@ def _author_and_review_story(
             base_branch=base_branch, parent_commit_sha=parent_commit_sha,
         )
         recovered = recovered or attempt > 1 or bool(auth and int(auth.get("rounds") or 1) > 1)
-        if outcome in ("approved", "stop", "sync_err", "ci_timeout"):
+        if outcome in ("approved", "stop", "sync_err", "ci_timeout", "review_stop"):
             return auth, rev, pr_number, detail, aux, recovered
         if outcome == "retry":
             last_fail_reason, feedback = "ci_failed", detail
             continue
         last_fail_reason = detail
-        if (rev and rev.get("retryable")) or attempt >= limit:
+        if (rev and (rev.get("retryable") or rev.get("stop_automatic_calls") or rev.get("escalate_to_architect"))) or attempt >= limit:
             break
         feedback = review_feedback(rev or {})
     return auth, rev, pr_number, last_fail_reason, None, recovered
@@ -516,10 +578,12 @@ def run_sprint_workflow(
     def _pause(sid: str, reason: str, **extra: Any) -> dict[str, Any]:
         tel["escalations_paused"] += 1
         tel["finished_at"] = utc_now_iso()
-        blocker = {"reason": reason, "next_owner": "architect" if ctx.execution_mode == "architect_direct" else "operator"}
-        DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "paused", "reason": reason})
+        decision = _extract_architect_decision(ctx, sid, reason, extra)
+        next_owner = "architect" if (decision is not None or ctx.execution_mode == "architect_direct") else "operator"
+        blocker = {"reason": reason, "next_owner": next_owner}
+        DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "paused", "reason": reason, **({"architect_decision": decision} if decision is not None else {})})
         base = step_pause_sprint(sprint_id, sid, reason)
-        return {**base, "blocker": blocker, "processed": processed, "sprint_telemetry": tel, "autonomy_report": _finalize_autonomy(), **extra}
+        return {**base, "blocker": blocker, **({"architect_decision": decision} if decision is not None else {}), "processed": processed, "sprint_telemetry": tel, "autonomy_report": _finalize_autonomy(), **extra}
 
     for story in stories:
         if story.get("status") in ("verified", "done"):
