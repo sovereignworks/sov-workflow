@@ -7,7 +7,7 @@ import math
 import re
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,7 @@ _PACK_REQUIRED_KEYS = frozenset({"role_id", "skill_version", "instructions", "me
 _RESULT_META_KEYS = (
     "display_name", "legacy_role_ids", "pack_format", "pack_sha256",
     "memory_id", "memory_revision", "scheduler_owner", "memory_digest",
-    "evidence_refs", "triage_input", "include_explanation", "no_autonomous_actions",
+    "evidence_refs", "triage_input", "deterministic_triage", "include_explanation", "no_autonomous_actions",
 )
 
 SpecialistBrokerFn = Callable[[dict[str, Any]], dict[str, Any]]
@@ -179,6 +179,20 @@ def _build_prompt(spec: SpecialistRoleSpec, bundle: list[dict[str, str]], task: 
     )
 
 
+def _pin_specialist_memory(
+    payload: dict[str, Any], memory_meta: dict[str, Any] | None, spec: SpecialistRoleSpec, task: str,
+) -> None:
+    if not memory_meta:
+        return
+    if payload.keys() & memory_meta.keys():
+        raise RuntimeError("authority_changed_before_replay")
+    payload.update(memory_meta)
+    if payload["role_id"] == HQ_OPS_ROLE_ID and payload.get("pack_sha256"):
+        # Instructions embed the approved snapshot. Keep all other role policy bound.
+        payload["authority_digest"] = replace(spec, skill_instructions="").policy_digest()
+        payload["task_digest"] = _hq_task_digest(task, payload)
+
+
 def build_specialist_request(
     *,
     caller: str,
@@ -237,8 +251,7 @@ def build_specialist_request(
         "portable_prior": portable_prior,
         "prompt": _build_prompt(spec, bundle, clean_task, portable_prior),
     }
-    if memory_meta:
-        payload.update(memory_meta)
+    _pin_specialist_memory(payload, memory_meta, spec, clean_task)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     payload["request_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return payload
@@ -278,6 +291,8 @@ def _pending_summary(req: dict[str, Any], *, state: str = "PENDING") -> dict[str
 def get_specialist_result(workflow_id: str, *, caller: str) -> dict[str, Any]:
     """Fetch a persisted or in-flight specialist workflow result strictly scoped to its authenticated caller."""
     wf_id, clean_caller = str(workflow_id or "").strip(), str(caller or "").strip()
+    if _host_verified_caller and clean_caller != _host_verified_caller:
+        raise PermissionError("specialist_result_principal_mismatch")
     status = DBOS.get_workflow_status(wf_id) if wf_id else None
     if status is None:
         raise LookupError("specialist_workflow_not_found")
@@ -503,18 +518,63 @@ def _assert_replay_matches(result: dict[str, Any], req: dict[str, Any]) -> None:
         raise RuntimeError("idempotency_conflict")
 
 
-def _handle_existing_workflow(existing: Any, wf_id: str, req: dict[str, Any], *, wait: bool) -> dict[str, Any]:
-    if existing.status == "SUCCESS":
-        prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
-        _assert_replay_matches(prior, req)
-        return {**prior, "completed": True, "duplicate": True}
-    stored = _extract_stored_request(existing)
-    if stored:
+def _triage_task(data: dict[str, Any]) -> str:
+    return (
+        "Question: is this worker stalled, and who owns the next action?\n"
+        f"SYNTHETIC_TASK_INPUT:\n{json.dumps(data, sort_keys=True)}"
+    )
+
+
+def _hq_task_digest(task: str, req: dict[str, Any]) -> str:
+    triage = req.get("triage_input")
+    # A default supplied by the pack belongs to the snapshot, not the caller's task.
+    if req.get("default_stall_after") and isinstance(triage, dict) and task == _triage_task(triage):
+        triage = {k: v for k, v in triage.items() if k != "stall_after_s"}
+        task = _triage_task(triage)
+    canonical = json.dumps([task, triage], sort_keys=True)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _matches_original_task(stored: dict[str, Any], req: dict[str, Any]) -> bool:
+    if "task_digest" in stored:
+        return stored["task_digest"] == req["task_digest"]
+    # Older admissions stored only the rendered prompt and resolved triage input.
+    # Refuse ambiguous task boundaries or a change to the resolved input.
+    parts = stored["prompt"].split("\n\nTASK:\n")
+    if len(parts) != 2 or stored.get("triage_input") != req.get("triage_input"):
+        return False
+    return _hq_task_digest(parts[1], req) == req["task_digest"]
+
+
+def _assert_admission_matches(stored: dict[str, Any], req: dict[str, Any]) -> None:
+    if req["role_id"] != HQ_OPS_ROLE_ID or not (req.get("pack_sha256") and stored.get("pack_sha256")):
+        return _assert_replay_matches(stored, req)
+    authority = (
+        "caller", "role_id", "request_id", "skill_version", "execution_mode",
+        "workspace_mode", "writable_workspace", "allowed_tools", "selected_alias",
+        "select", "include_explanation", "no_autonomous_actions",
+    )
+    if "authority_digest" in stored:
+        authority += ("authority_digest",)
+    if any(stored.get(key) != req.get(key) for key in authority):
+        raise RuntimeError("authority_changed_before_replay")
+    if not _matches_original_task(stored, req):
+        raise RuntimeError("idempotency_conflict")
+    if any(stored.get(key) != req.get(key) for key in ("continue_workflow_id", "timeout_s")):
+        raise RuntimeError("idempotency_conflict")
+    if stored["pack_sha256"] == req["pack_sha256"] and "task_digest" in stored:
         _assert_replay_matches(stored, req)
-    if not wait:
-        return {**_pending_summary(req, state=str(existing.status)), "duplicate": True}
+
+
+def _handle_existing_workflow(existing: Any, wf_id: str, req: dict[str, Any], *, wait: bool) -> dict[str, Any]:
+    stored = _extract_stored_request(existing)
+    _assert_admission_matches(stored, req)
+    if existing.status != "SUCCESS" and not wait:
+        return {**_pending_summary(stored, state=str(existing.status)), "duplicate": True}
     prior = dict(DBOS.retrieve_workflow(wf_id).get_result())
-    _assert_replay_matches(prior, req)
+    _assert_replay_matches(prior, stored)
+    if "deterministic_triage" in stored:
+        prior["deterministic_triage"] = stored["deterministic_triage"]
     return {**prior, "completed": True, "duplicate": True}
 
 
@@ -526,10 +586,12 @@ def _start_or_attach_workflow(wf_id: str, req: dict[str, Any], *, wait: bool) ->
         if existing is None:
             with SetWorkflowID(wf_id), SetWorkflowTimeout(timeout_s):
                 handle = DBOS.start_workflow(_specialist_role_workflow, req)
-            stored = _extract_stored_request(DBOS.get_workflow_status(wf_id))
-            if stored:
-                _assert_replay_matches(stored, req)
-            if not wait:
+            admitted = DBOS.get_workflow_status(wf_id)
+            stored = _extract_stored_request(admitted)
+            if stored and stored.get("request_hash") != req["request_hash"]:
+                # Another process won admission between lookup and start.
+                existing = admitted
+            elif not wait:
                 return {**_pending_summary(req), "duplicate": False}
     if existing is not None:
         return _handle_existing_workflow(existing, wf_id, req, wait=wait)
@@ -771,11 +833,9 @@ def invoke_hq_ops_triage(
         "memory_revision": pack["memory_revision"],
         "evidence_refs": list(pack["evidence_refs"]),
     }
-    task = (
-        "Question: is this worker stalled, and who owns the next action?\n"
-        f"SYNTHETIC_TASK_INPUT:\n{json.dumps(clean_input, sort_keys=True)}"
-    )
+    task = _triage_task(clean_input)
     memory_meta = {
+        "default_stall_after": "stall_after_s" not in triage_input,
         "display_name": pack["display_name"],
         "legacy_role_ids": list(pack["legacy_role_ids"]),
         "pack_format": pack["pack_format"],
