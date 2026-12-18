@@ -9,7 +9,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -115,29 +115,67 @@ def _match_sprint_story(ev: dict[str, Any], sprint_id: str, story_ids: set[str])
     return sid if (sid := str(ev.get("story_id") or "").strip()) in story_ids and str(ev.get("sprint_id") or "").strip() in ("", sprint_id) else ""
 
 
+def _recovery_keys(ev: dict[str, Any]) -> set[tuple[str, str]]:
+    return {
+        (field, value) for field in ("episode_id", "call_id", "resume_key", "pr_number", "evidence_id")
+        if (value := str(ev.get(field) or "").strip())
+    }
+
+
+def _group_recoveries(events: dict[str, list[dict[str, Any]]]) -> list[dict[str, dict[str, Any]]]:
+    """Join aliases transitively, keeping the first record of each kind in input order."""
+    groups: list[tuple[set[tuple[str, str]], dict[str, dict[str, Any]]]] = []
+    for kind in ("repairs", "resumes", "pauses"):
+        for ev in events[kind]:
+            keys = _recovery_keys(ev)
+            matches = [i for i, (known, _) in enumerate(groups) if keys & known]
+            records = {kind: ev}
+            for i in reversed(matches):
+                known, earlier = groups.pop(i)
+                keys.update(known)
+                records.update(earlier)
+            groups.insert(matches[0] if matches else len(groups), (keys, records))
+    return [records for _, records in groups]
+
+
+def _pair_legacy_recoveries(groups: list[dict[str, dict[str, Any]]]) -> list[dict[str, dict[str, Any]]]:
+    """Keep chronological PR/resume pairing only where explicit identities do not separate them."""
+    paired: list[dict[str, dict[str, Any]]] = []
+    for group in sorted(groups, key=lambda g: str((g.get("repairs") or g["resumes"]).get("ts") or "")):
+        previous = paired[-1] if paired else {}
+        if "repairs" in previous and "resumes" not in previous and "repairs" not in group:
+            prior = dict(_recovery_keys(previous["repairs"]))
+            current = dict(_recovery_keys(group["resumes"]))
+            if prior.keys().isdisjoint(current) and not ("pauses" in previous and "pauses" in group):
+                previous.update(group)
+                continue
+        paired.append(group)
+    return paired
+
+
 def _build_story_episodes(
-    sprint_id: str, sid: str, pauses: list[dict[str, Any]], repairs: list[dict[str, Any]],
-    deliveries: list[dict[str, Any]], resumes: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    timeline = sorted(
-        [(str(r.get("ts") or ""), 0, i, "repair_pr", r) for i, r in enumerate(repairs)]
-        + [(str(r.get("ts") or ""), 1, i, "resume", r) for i, r in enumerate(resumes)],
-        key=lambda item: (item[0], item[1], item[2]),
-    )
-    episodes: list[dict[str, Any]] = []
-    for _, _, _, kind, ev in timeline:
-        prev = episodes[-1] if episodes else None
-        if kind == "resume" and prev is not None and prev["kind"] == "external_repair_pr":
-            prev["kind"] = "repair_and_resume"
-            prev["resumes"].append(ev)
-            continue
+    sprint_id: str, sid: str, events: dict[str, list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], bool]:
+    groups = _group_recoveries(events)
+    recoveries = _pair_legacy_recoveries([g for g in groups if "repairs" in g or "resumes" in g])
+    # Legacy pauses have only story scope. An identified pause requires a matching recovery.
+    unmatched = [g["pauses"] for g in groups if g.keys() == {"pauses"}]
+    pauses = [p for p in unmatched if not _recovery_keys(p)]
+    missing = len(unmatched) > len(pauses) or len(pauses) > sum("pauses" not in g for g in recoveries)
+    available = ([pause] for pause in pauses)
+    episodes = []
+    for group in recoveries:
+        repair, resume = group.get("repairs"), group.get("resumes")
+        linked_pauses = [group["pauses"]] if "pauses" in group else next(available, [])
+        single_kind = "external_repair_pr" if repair else "manual_resume"
         episodes.append({
             "sprint_id": sprint_id, "story_id": sid,
-            "kind": "external_repair_pr" if kind == "repair_pr" else "manual_resume",
-            "pauses": list(pauses), "repair_prs": [ev] if kind == "repair_pr" else [],
-            "deliveries": list(deliveries), "resumes": [ev] if kind == "resume" else [],
+            "kind": "repair_and_resume" if repair and resume else single_kind,
+            "pauses": linked_pauses,
+            "repair_prs": [repair] if repair else [], "resumes": [resume] if resume else [],
+            "deliveries": list(events["deliveries"]),
         })
-    return episodes
+    return episodes, missing
 
 
 def _count_story_outcomes(stories: list[dict[str, Any]], by_sid: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, int]:
@@ -153,27 +191,24 @@ def _count_story_outcomes(stories: list[dict[str, Any]], by_sid: dict[str, dict[
     return {"reviewed": reviewed, "integrated": integrated, "acceptance_verified": verified}
 
 
-def _dedupe_resumes(resumes: Any) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    return [r for r in resumes if not (rk := str(r.get("resume_key") or "").strip()) or (rk not in seen and not seen.add(rk))]
-
-
 def _autonomy_flags(has_episodes: bool, incomplete: bool) -> dict[str, Any]:
-    if has_episodes:
-        return {"is_assisted_sprint": True, "accounting_status": "unknown" if incomplete else "complete", "autonomy_status": "assisted"}
-    return {"is_assisted_sprint": None if incomplete else False, "accounting_status": "unknown" if incomplete else "complete", "autonomy_status": "unknown" if incomplete else "autonomous"}
+    return {
+        "is_assisted_sprint": True if has_episodes else None if incomplete else False,
+        "accounting_status": "unknown" if incomplete else "complete",
+        "autonomy_status": "unknown" if incomplete else "assisted" if has_episodes else "autonomous",
+    }
 
 
 def compute_sprint_autonomy_report(
     *,
     sprint_id: str,
     stories: list[dict[str, Any]],
-    pauses: list[dict[str, Any]] = (),
-    repair_prs: list[dict[str, Any]] = (),
-    deliveries: list[dict[str, Any]] = (),
-    resumes: list[dict[str, Any]] = (),
-    external_prs: list[dict[str, Any]] = (),
-    reviews: list[dict[str, Any]] = (),
+    pauses: Sequence[dict[str, Any]] = (),
+    repair_prs: Sequence[dict[str, Any]] = (),
+    deliveries: Sequence[dict[str, Any]] = (),
+    resumes: Sequence[dict[str, Any]] = (),
+    external_prs: Sequence[dict[str, Any]] = (),
+    reviews: Sequence[dict[str, Any]] = (),
     accounting_incomplete: bool = False,
 ) -> dict[str, Any]:
     """Link pause/repair_pr/delivery/resume by (sprint_id, story_id) into assisted episodes without false positives."""
@@ -187,12 +222,22 @@ def compute_sprint_autonomy_report(
                 by_sid[sid][bucket].append(dict(ev))
             elif bucket == "repairs":
                 unknown.append({**ev, "attribution": "unknown"})
-    episodes = [
-        ep for sid in sorted(story_ids)
-        for ep in _build_story_episodes(sprint_id, sid, by_sid[sid]["pauses"], by_sid[sid]["repairs"], by_sid[sid]["deliveries"], _dedupe_resumes(by_sid[sid]["resumes"]))
-    ]
     outcomes = _count_story_outcomes(stories, by_sid)
-    incomplete = bool(accounting_incomplete) or (bool(pauses) and not episodes and outcomes["acceptance_verified"] > 0)
+    episodes = []
+    incomplete = accounting_incomplete or any(
+        not _match_sprint_story(ev, sprint_id, story_ids) or not _recovery_keys(ev)
+        for ev in (*resumes, *repair_prs, *external_prs)
+        if str(ev.get("sprint_id") or "").strip() in ("", sprint_id)
+    )
+    unmatched_pause = any(
+        not _match_sprint_story(p, sprint_id, story_ids) for p in pauses
+        if str(p.get("sprint_id") or "").strip() in ("", sprint_id)
+    )
+    for sid in sorted(story_ids):
+        linked, missing = _build_story_episodes(sprint_id, sid, by_sid[sid])
+        episodes.extend(linked)
+        unmatched_pause |= missing
+    incomplete |= unmatched_pause and outcomes["acceptance_verified"] > 0
     return {
         "sprint_id": sprint_id, "outcomes": outcomes,
         "assisted_episodes": episodes, "assisted_episode_count": len(episodes),
@@ -202,18 +247,24 @@ def compute_sprint_autonomy_report(
     }
 
 
-def _parse_intervention_ev(ev: dict[str, Any], sprint_id: str, sid: str) -> dict[str, Any]:
+def _parse_intervention_ev(ev: dict[str, Any], sprint_id: str, sid: str, index: int) -> dict[str, Any]:
     raw = str(ev.get("summary") or "").strip()
     try:
-        data = json.loads(raw) if raw.startswith("{") else {}
+        data = json.loads(raw) if raw.startswith("{") else None
     except (ValueError, RecursionError):
-        data = {}
+        data = None
+    # Legacy free-text interventions are confirmed by their Agile history entry.
+    if data is None:
+        data = {"evidence_id": f"history:{index}"}
+    data.update({key: ev[key] for key in ("episode_id", "call_id", "resume_key") if ev.get(key)})
+    if ev.get("id"):
+        data["evidence_id"] = ev["id"]
     # Only the Agile history query determines which story and sprint received assistance.
     return {"summary": raw[:200], **data, "sprint_id": sprint_id, "story_id": sid}
 
 
 def build_sprint_autonomy_from_agile(
-    agile: Any, sprint_id: str, stories: list[dict[str, Any]], *, external_prs: list[dict[str, Any]] = (), accounting_incomplete: bool = False,
+    agile: Any, sprint_id: str, stories: list[dict[str, Any]], *, external_prs: Sequence[dict[str, Any]] = (), accounting_incomplete: bool = False,
 ) -> dict[str, Any]:
     """Assemble operator-visible autonomy report from real Agile story_history (Control interventions, reviews, deliveries)."""
     resumes, deliveries, reviews, incomplete = [], [], [], bool(accounting_incomplete)
@@ -227,7 +278,14 @@ def build_sprint_autonomy_from_agile(
         if not isinstance(hist, dict):
             incomplete = True
             continue
-        resumes.extend(_parse_intervention_ev(ev, sprint_id, sid) for ev in (hist.get("evidence") or []) if isinstance(ev, dict) and ev.get("kind") == "intervention")
+        evidence = hist.get("evidence")
+        if not isinstance(evidence, list):
+            incomplete, evidence = True, []
+        resumes.extend(
+            _parse_intervention_ev(ev, sprint_id, sid, i)
+            for i, ev in enumerate(evidence)
+            if isinstance(ev, dict) and ev.get("kind") == "intervention"
+        )
         deliveries.extend({**d, "sprint_id": sprint_id, "story_id": sid} for d in (hist.get("deliveries") or []) if isinstance(d, dict) and d.get("status") == "verified")
         reviews.extend({**r, "sprint_id": sprint_id, "story_id": sid} for r in (hist.get("reviews") or []) if isinstance(r, dict))
     return compute_sprint_autonomy_report(sprint_id=sprint_id, stories=stories, deliveries=deliveries, resumes=resumes, external_prs=list(external_prs), reviews=reviews, accounting_incomplete=incomplete)

@@ -634,7 +634,17 @@ class _SprintRun:
 
     def _finalize_autonomy(self) -> dict[str, Any]:
         rep = step_autonomy_report(self.sprint_id, self.stories)
-        self.tel["human_interventions"] = max(int(self.tel["human_interventions"]), int(rep.get("assisted_episode_count") or 0))
+        self.tel["human_interventions"] = max(
+            int(self.tel.get("human_interventions") or 0), int(rep.get("assisted_episode_count") or 0),
+        )
+        if (
+            self.tel.get("author_call_accounting") == "unknown"
+            or self.tel.get("author_attempt_exceptions")
+            or self.tel.get("unknown_author_calls")
+        ):
+            rep.update(accounting_status="unknown", autonomy_status="unknown", is_assisted_sprint=None)
+        if self.tel["human_interventions"] > 0 or int(self.tel.get("neon_interventions") or 0) > 0:
+            rep.update(autonomy_status="assisted", is_assisted_sprint=True)
         return rep
 
     def _progress(self, stage: str, **details: Any) -> None:
