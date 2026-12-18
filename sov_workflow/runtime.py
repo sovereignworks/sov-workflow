@@ -208,7 +208,7 @@ def _parse_intervention_ev(ev: dict[str, Any], sprint_id: str, sid: str) -> dict
         data = json.loads(raw) if raw.startswith("{") else {}
     except ValueError:
         data = {}
-    return {"sprint_id": sprint_id, "story_id": sid, "summary": raw[:200], **(data if isinstance(data, dict) else {})}
+    return {"summary": raw[:200], **(data if isinstance(data, dict) else {}), "sprint_id": sprint_id, "story_id": sid}
 
 
 def build_sprint_autonomy_from_agile(
