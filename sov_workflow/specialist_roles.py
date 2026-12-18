@@ -6,12 +6,15 @@ import json
 import math
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
+
+from .specialist_memory import build_gated_memory_context, render_gated_memory_block
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 _SAFE_READ_ONLY_TOOLS = frozenset({"read_file", "grep_search", "list_dir", "git_log"})
@@ -24,7 +27,9 @@ HQ_OPS_PACK_FORMAT = "hq_ops.pack.v1"
 HQ_AULE_LOCAL_SELECTOR: dict[str, str] = {"client": "local", "family": "local", "model": "qwen4-35b-a3b"}
 _TRIAGE_KEYS = frozenset({"job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s"})
 _PACK_REQUIRED_KEYS = frozenset({"role_id", "skill_version", "instructions", "memory_id", "memory_revision", "scheduler_owner", "evidence_refs"})
+_DISPATCH_KEYS = ("memory_context_digest", "memory_provenance", "memory_excluded_count", "dependency_receipts")
 _RESULT_META_KEYS = (
+    *_DISPATCH_KEYS,
     "display_name", "legacy_role_ids", "pack_format", "pack_sha256",
     "memory_id", "memory_revision", "scheduler_owner", "memory_digest",
     "evidence_refs", "triage_input", "deterministic_triage", "include_explanation", "no_autonomous_actions",
@@ -184,7 +189,7 @@ def _pin_specialist_memory(
 ) -> None:
     if not memory_meta:
         return
-    if payload.keys() & memory_meta.keys():
+    if memory_meta.keys() & (payload.keys() | set(_DISPATCH_KEYS) | {"dispatch_hash", "memory_scope"}):
         raise RuntimeError("authority_changed_before_replay")
     payload.update(memory_meta)
     if payload["role_id"] == HQ_OPS_ROLE_ID and payload.get("pack_sha256"):
@@ -252,9 +257,13 @@ def build_specialist_request(
         "prompt": _build_prompt(spec, bundle, clean_task, portable_prior),
     }
     _pin_specialist_memory(payload, memory_meta, spec, clean_task)
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    payload["request_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    payload["request_hash"] = _request_hash(payload)
     return payload
+
+
+def _request_hash(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _extract_stored_request(status: Any) -> dict[str, Any]:
@@ -495,7 +504,8 @@ def _reconcile_deterministic_triage(request: dict[str, Any], result: dict[str, A
 
 @DBOS.workflow()
 def _specialist_role_workflow(request: dict[str, Any]) -> dict[str, Any]:
-    DBOS.set_event("specialist_meta", {"role_id": request["role_id"], "skill_version": request["skill_version"], "policy_digest": request["policy_digest"], "caller": request["caller"], "request_hash": request["request_hash"]})
+    keys = ("role_id", "skill_version", "policy_digest", "caller", "request_hash", *_DISPATCH_KEYS)
+    DBOS.set_event("specialist_meta", {key: request[key] for key in keys if key in request})
     auth_verdict = request.get("deterministic_triage")
     if isinstance(auth_verdict, dict) and not request.get("include_explanation", False):
         result = _rules_only_triage_result(request, auth_verdict)
@@ -511,10 +521,10 @@ def _specialist_role_workflow(request: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _assert_replay_matches(result: dict[str, Any], req: dict[str, Any]) -> None:
+def _assert_replay_matches(result: dict[str, Any], req: dict[str, Any], *, key: str = "request_hash") -> None:
     if result.get("policy_digest") != req["policy_digest"]:
         raise RuntimeError("policy_changed_before_replay")
-    if result.get("request_hash") != req["request_hash"]:
+    if key not in req or result.get(key) != req[key]:
         raise RuntimeError("idempotency_conflict")
 
 
@@ -547,6 +557,10 @@ def _matches_original_task(stored: dict[str, Any], req: dict[str, Any]) -> bool:
 
 
 def _assert_admission_matches(stored: dict[str, Any], req: dict[str, Any]) -> None:
+    if "dispatch_hash" in req or "dispatch_hash" in stored:
+        if stored.get("caller") != req["caller"]:
+            raise PermissionError("caller_identity_mismatch")
+        return _assert_replay_matches(stored, req, key="dispatch_hash")
     if req["role_id"] != HQ_OPS_ROLE_ID or not (req.get("pack_sha256") and stored.get("pack_sha256")):
         return _assert_replay_matches(stored, req)
     authority = (
@@ -600,6 +614,73 @@ def _start_or_attach_workflow(wf_id: str, req: dict[str, Any], *, wait: bool) ->
     return {**result, "completed": True, "duplicate": False}
 
 
+def _dependency_receipt(dependency: str | dict[str, str], caller: str) -> dict[str, Any]:
+    if isinstance(dependency, str):
+        dependency = {"workflow_id": dependency}
+    if not isinstance(dependency, dict) or dependency.keys() - {"workflow_id", "expected_digest"}:
+        raise ValueError("invalid_specialist_dependency")
+    wf_id = dependency.get("workflow_id")
+    if not isinstance(wf_id, str) or not wf_id:
+        raise ValueError("invalid_specialist_dependency")
+    status = DBOS.get_workflow_status(wf_id)
+    if status is None or status.status != "SUCCESS" or status.name != _specialist_role_workflow.__name__:
+        raise ValueError("specialist_dependency_not_successful")
+    stored = _extract_stored_request(status)
+    if stored.get("caller") != caller:
+        raise PermissionError("specialist_dependency_principal_mismatch")
+    prior = get_specialist_result(wf_id, caller=caller)
+    if not prior.get("ok") or prior.get("workflow_id") != wf_id:
+        raise ValueError("specialist_dependency_not_successful")
+    _assert_replay_matches(prior, stored)
+    memory_digest = stored.get("memory_context_digest")
+    if "expected_digest" in dependency and dependency["expected_digest"] != (memory_digest or stored["policy_digest"]):
+        raise ValueError("specialist_dependency_digest_mismatch")
+    return {
+        "workflow_id": wf_id, "status": status.status, "policy_digest": stored["policy_digest"],
+        "memory_context_digest": memory_digest,
+    }
+
+
+def _dispatch_with_memory(
+    req: dict[str, Any], records: Iterable[Mapping[str, Any]], scope: Mapping[str, str],
+    dependencies: list[str | dict[str, str]], now_utc: datetime | str | None, wait: bool,
+) -> dict[str, Any]:
+    if not _host_verified_caller or req["caller"] != _host_verified_caller:
+        raise PermissionError("verified_specialist_caller_required")
+    target = {"caller": req["caller"], "role_id": req["role_id"]}
+    if any(key in scope and scope[key] != value for key, value in target.items()):
+        raise PermissionError("specialist_memory_scope_mismatch")
+    if not isinstance(dependencies, list):
+        raise ValueError("invalid_specialist_dependencies")
+    req["memory_scope"] = {**scope, **target}
+    req["dependency_receipts"] = [_dependency_receipt(dep, req["caller"]) for dep in dependencies]
+    # One admission per gated request ID, including across caller and role changes.
+    wf_id = f"specialist-memory:{req['request_id']}"
+    req.update(workflow_id=wf_id, idempotency_key=f"wf:{wf_id}")
+    del req["request_hash"]
+    req["dispatch_hash"] = _request_hash(req)
+    existing = DBOS.get_workflow_status(wf_id)
+    if existing is not None:
+        return _handle_existing_workflow(existing, wf_id, req, wait=wait)
+
+    bundle = build_gated_memory_context(records, target_scope=req["memory_scope"], now_utc=now_utc)
+    if block := render_gated_memory_block(bundle):
+        req["prompt"] += "\n\n" + block
+    req.update(
+        memory_context_digest=bundle["context_digest"], memory_provenance=bundle["provenance"],
+        memory_excluded_count=len(bundle["excluded"]),
+    )
+    req["request_hash"] = _request_hash(req)
+    return _start_or_attach_workflow(wf_id, req, wait=wait)
+
+
+def _effective_caller(caller: str | None) -> str:
+    effective_caller = _host_verified_caller or str(caller or "").strip()
+    if _host_verified_caller and caller is not None and str(caller).strip() != _host_verified_caller:
+        raise PermissionError("caller_identity_mismatch")
+    return effective_caller
+
+
 def invoke_specialist_role(
     *,
     caller: str | None = None,
@@ -614,11 +695,17 @@ def invoke_specialist_role(
     roles: dict[str, SpecialistRoleSpec] | None = None,
     wait: bool = True,
     memory_meta: dict[str, Any] | None = None,
+    memory_records: Iterable[Mapping[str, Any]] | None = None,
+    memory_scope: Mapping[str, str] | None = None,
+    dependencies: list[str | dict[str, str]] | None = None,
+    now_utc: datetime | str | None = None,
 ) -> dict[str, Any]:
-    """Durably invoke a read-only specialist role with portable model-agnostic follow-up (sync or detached)."""
-    effective_caller = _host_verified_caller or str(caller or "").strip()
-    if _host_verified_caller and caller is not None and str(caller).strip() != _host_verified_caller:
-        raise PermissionError("caller_identity_mismatch")
+    """Invoke a read-only specialist. Gated dispatch requires a host-authenticated caller.
+
+    Pass the host program in memory_scope. Dependency pins identify the upstream
+    memory context, falling back to policy for workflows without gated memory.
+    """
+    effective_caller = _effective_caller(caller)
     catalog = READ_ONLY_SPECIALIST_ROLES if roles is None else roles
     clean_role = str(role_id or "").strip()
     if clean_role not in catalog:
@@ -634,6 +721,14 @@ def invoke_specialist_role(
         continue_workflow_id=continue_workflow_id, portable_prior=portable_prior, roles=roles,
         memory_meta=memory_meta,
     )
+    if any(value is not None for value in (memory_records, memory_scope, dependencies, now_utc)):
+        if memory_meta or catalog[clean_role].role_id != clean_role:
+            raise PermissionError("invalid_specialist_memory_authority")
+        return _dispatch_with_memory(
+            req, () if memory_records is None else memory_records,
+            {"program": "sov-workflow"} if memory_scope is None else memory_scope,
+            [] if dependencies is None else dependencies, now_utc, wait,
+        )
     return _start_or_attach_workflow(req["workflow_id"], req, wait=wait)
 
 
