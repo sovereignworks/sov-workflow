@@ -337,6 +337,26 @@ def _record_author_result(tel: dict[str, Any], auth: dict[str, Any], t0: float) 
         auth.pop("decision_brief", None)
 
 
+def _timed_author_step(
+    tel: dict[str, Any], sid: str, attempt: int | str, *args: Any,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    try:
+        auth = step_author_story(*args)
+    except Exception as exc:
+        end = time.monotonic()
+        bump_phase(tel, "coding", t0, now=end)
+        tel.setdefault("author_attempt_exceptions", []).append({
+            "story_id": sid, "attempt": attempt, "outcome": "exception",
+            "error_type": type(exc).__name__, "duration_s": end - t0,
+            "provider_call_count": "unknown",
+        })
+        tel["unknown_author_calls"] = tel.get("unknown_author_calls", 0) + 1
+        raise
+    _record_author_result(tel, auth, t0)
+    return auth
+
+
 def _author_step_or_reuse(
     program_code: str, sprint_id: str, story: dict[str, Any], *, sid: str, attempt: int,
     open_pr: dict[str, Any] | None, pr_number: int | None, feedback: str, decision_brief: str,
@@ -345,9 +365,7 @@ def _author_step_or_reuse(
     if attempt == 1 and open_pr is not None:
         return None, open_pr, int(open_pr["pr_number"]), ""
     DBOS.set_event("progress", {"program": program_code, "sprint_id": sprint_id, "story_id": sid, "stage": "author", "attempt": attempt})
-    t0 = time.monotonic()
-    auth = step_author_story(story, pr_number, feedback, decision_brief, base_branch, parent_commit_sha)
-    _record_author_result(tel, auth, t0)
+    auth = _timed_author_step(tel, sid, attempt, story, pr_number, feedback, decision_brief, base_branch, parent_commit_sha)
     collect_stage_usage(tel, stage="author", items=auth.get("usage"))
     if not auth.get("ok"):
         return "stop", auth, pr_number, str(auth.get("reason") or "author_failed")
@@ -472,10 +490,10 @@ def _run_repair_author(
     story: dict[str, Any], *, pr_number: int | None, feedback: str, decision_brief: str,
     branch: str, require_red_green: bool, tel: dict[str, Any],
 ) -> dict[str, Any]:
-    t0 = time.monotonic()
-    auth = step_author_story(story, pr_number, feedback, decision_brief, "main", "", branch, require_red_green, 1)
-    _record_author_result(tel, auth, t0)
-    return auth
+    return _timed_author_step(
+        tel, str(story.get("id", "")), "repair", story, pr_number, feedback, decision_brief,
+        "main", "", branch, require_red_green, 1,
+    )
 
 
 def _ship_with_conflict_recovery(
