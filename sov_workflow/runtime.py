@@ -357,10 +357,34 @@ def load_prior_brief_from_agile(agile: Any, story_ids: list[str]) -> str:
 
 
 def collect_stage_usage(tel: dict[str, Any], *, stage: str, items: list[dict[str, Any]] | None) -> None:
-    """Append actual model/lane/token usage records into sprint telemetry."""
+    # Architect review seats can reuse IDs across stories. The runner advances
+    # this counter only once a story completes, so retries retain the same scope.
+    story_index = (
+        tel.get("autonomous_completions", 0)
+        if stage == "review" and tel.get("execution_mode") == "architect_direct" else 0
+    )
     for item in items or []:
-        if isinstance(item, dict) and (rec := {k: item[k] for k in ("call_id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens") if item.get(k) is not None}):
-            tel.setdefault("usage", []).append({"stage": stage, **rec})
+        if (
+            isinstance(item, dict)
+            and (rec := {
+                k: item[k]
+                for k in ("call_id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens")
+                if item.get(k) is not None
+            })
+            and (
+                not str(rec.get("call_id", "")).strip()
+                or not any(
+                    isinstance(prev, dict)
+                    and prev.get("stage") == stage
+                    and prev.get("story_index", 0) == story_index
+                    and prev.get("call_id") == rec["call_id"]
+                    for prev in tel.get("usage", [])
+                )
+            )
+        ):
+            tel.setdefault("usage", []).append({
+                "stage": stage, **rec, **({"story_index": story_index} if story_index else {}),
+            })
 
 _SCHEMA_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
