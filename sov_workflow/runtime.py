@@ -181,7 +181,7 @@ def compute_sprint_autonomy_report(
     by_sid = {sid: {"pauses": [], "repairs": [], "deliveries": [], "resumes": [], "approved_reviews": []} for sid in story_ids}
     unknown: list[dict[str, Any]] = []
     ok_reviews = [r for r in reviews if isinstance(r, dict) and str(r.get("status") or "").lower() in ("approved", "merged")]
-    for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", _dedupe_resumes(resumes)), ("approved_reviews", ok_reviews)):
+    for bucket, items in (("pauses", pauses), ("repairs", (*repair_prs, *external_prs)), ("deliveries", deliveries), ("resumes", resumes), ("approved_reviews", ok_reviews)):
         for ev in items:
             if sid := _match_sprint_story(ev, sprint_id, story_ids):
                 by_sid[sid][bucket].append(dict(ev))
@@ -189,7 +189,7 @@ def compute_sprint_autonomy_report(
                 unknown.append({**ev, "attribution": "unknown"})
     episodes = [
         ep for sid in sorted(story_ids)
-        for ep in _build_story_episodes(sprint_id, sid, by_sid[sid]["pauses"], by_sid[sid]["repairs"], by_sid[sid]["deliveries"], by_sid[sid]["resumes"])
+        for ep in _build_story_episodes(sprint_id, sid, by_sid[sid]["pauses"], by_sid[sid]["repairs"], by_sid[sid]["deliveries"], _dedupe_resumes(by_sid[sid]["resumes"]))
     ]
     outcomes = _count_story_outcomes(stories, by_sid)
     incomplete = bool(accounting_incomplete) or (bool(pauses) and not episodes and outcomes["acceptance_verified"] > 0)
