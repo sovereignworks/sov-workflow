@@ -206,9 +206,10 @@ def _parse_intervention_ev(ev: dict[str, Any], sprint_id: str, sid: str) -> dict
     raw = str(ev.get("summary") or "").strip()
     try:
         data = json.loads(raw) if raw.startswith("{") else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         data = {}
-    return {"summary": raw[:200], **(data if isinstance(data, dict) else {}), "sprint_id": sprint_id, "story_id": sid}
+    # Only the Agile history query determines which story and sprint received assistance.
+    return {"summary": raw[:200], **data, "sprint_id": sprint_id, "story_id": sid}
 
 
 def build_sprint_autonomy_from_agile(

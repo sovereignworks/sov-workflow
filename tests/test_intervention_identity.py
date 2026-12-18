@@ -35,6 +35,7 @@ class InterventionIdentityTests(unittest.TestCase):
             {"sprint_id": "foreign"},
             {"story_id": "other", "sprint_id": "foreign"},
             {"story_id": "", "sprint_id": ""},
+            {"story_id": " ", "sprint_id": None},
             {"sprint_id": " "},
             {"story_id": "assisted", "sprint_id": "current"},
             {},
@@ -45,6 +46,10 @@ class InterventionIdentityTests(unittest.TestCase):
                 self.assertEqual({key: resume[key] for key in metadata}, metadata)
 
     def test_unstructured_summaries_retain_text(self) -> None:
-        for raw in ('{"story_id":', "operator resumed", ""):
+        for raw in ('{"story_id":', "operator resumed", "", '[{"story_id":"other"}]'):
             with self.subTest(raw=raw):
                 self.assertEqual(self.reported_resume(raw)["summary"], raw)
+
+    def test_excessively_nested_malformed_summary_keeps_assistance(self) -> None:
+        raw = '{"story_id":"other","details":' + "[" * 10_000
+        self.assertEqual(self.reported_resume(raw)["summary"], raw[:200])
