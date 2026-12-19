@@ -169,6 +169,52 @@ class TestHouseholdRuntime(unittest.TestCase):
         execute_occurrence(self.store, "occ-a", effect_fn=lambda _e: register_expected_occurrence(self.store, occ_b), now_utc="2026-12-19T10:03:00Z")
         self.assertIn("occ-b", self.store.load_state()["occurrences"])
 
+    def test_r2_concurrent_lock_and_replacement_revision_preserved(self) -> None:
+        import threading
+
+        # 1. Controlled interleaving: thread registering B cannot be erased by A's completion write.
+        occ_a = ExpectedOccurrence(occurrence_id="occ-int-a", kind="reminder", due_at="2026-12-19T10:00:00Z", source_revision="r1")
+        occ_b = ExpectedOccurrence(occurrence_id="occ-int-b", kind="sync", due_at="2026-12-19T10:00:00Z", source_revision="r1")
+        register_expected_occurrence(self.store, occ_a)
+        orig_save = self.store.save_state
+        entered = threading.Event()
+        release = threading.Event()
+        paused = {"done": False}
+
+        def gated_save(payload: dict) -> None:
+            if not paused["done"] and payload["occurrences"].get("occ-int-a", {}).get("status") == "completed":
+                paused["done"] = True
+                entered.set()
+                release.wait(timeout=5.0)
+            orig_save(payload)
+
+        self.store.save_state = gated_save  # type: ignore[method-assign]
+        t_a = threading.Thread(target=lambda: execute_occurrence(self.store, "occ-int-a", effect_fn=lambda _e: None, now_utc="2026-12-19T10:01:00Z"))
+        t_a.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+        reg_done = threading.Event()
+        t_b = threading.Thread(target=lambda: (register_expected_occurrence(self.store, occ_b), reg_done.set()))
+        t_b.start()
+        # B waits on state_lock instead of racing between A's reload and save.
+        self.assertFalse(reg_done.wait(timeout=0.05))
+        release.set()
+        t_a.join(timeout=5.0)
+        t_b.join(timeout=5.0)
+        self.store.save_state = orig_save  # type: ignore[method-assign]
+        self.assertEqual(set(self.store.load_state()["occurrences"].keys()), {"occ-int-a", "occ-int-b"})
+
+        # 2. Callback registering replacement revision (rev-2) inside rev-1's callback is NEVER marked completed.
+        r1 = ExpectedOccurrence(occurrence_id="occ-rev", kind="reminder", due_at="2026-12-19T10:00:00Z", source_revision="r1")
+        r2 = ExpectedOccurrence(occurrence_id="occ-rev", kind="reminder", due_at="2026-12-19T10:00:00Z", source_revision="r2")
+        register_expected_occurrence(self.store, r1)
+        execute_occurrence(self.store, "occ-rev", effect_fn=lambda _e: register_expected_occurrence(self.store, r2), now_utc="2026-12-19T10:02:00Z")
+        cur_r2 = self.store.load_state()["occurrences"]["occ-rev"]
+        self.assertEqual((cur_r2["source_revision"], cur_r2["status"], cur_r2["attempt_count"]), ("r2", "expected", 0))
+        self.assertIn(r1.effect_id, self.store.load_receipts())
+        self.assertNotIn(r2.effect_id, self.store.load_receipts())
+        rec = reconcile_overdue_jobs(self.store, now_utc="2026-12-19T10:05:00Z", runtime_version="2")
+        self.assertIn("occ-rev", rec["requeued"])
+
     def test_upgrade_preserves_future_queued_work_and_independent_missed_run_detector(self) -> None:
         future_occ = ExpectedOccurrence(
             occurrence_id="occ-future", kind="reminder", due_at="2026-12-19T15:00:00Z", source_revision="r1",

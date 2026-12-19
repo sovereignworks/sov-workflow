@@ -1,11 +1,13 @@
 """OP0: Isolated durable household execution primitives built on SOV-Workflow DBOS."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -115,6 +117,18 @@ class FileHouseholdStore:
         self.state_file = self.state_dir / "household_state.json"
         self.receipts_file = self.state_dir / "effect_receipts.json"
         self.health_file = self.state_dir / "health_redacted.json"
+        self.lock_file = self.state_dir / ".household.lock"
+
+    @contextmanager
+    def state_lock(self) -> Iterator[None]:
+        """Serialize read-modify-write across threads and processes (never held across callbacks)."""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with self.lock_file.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def load_state(self) -> dict[str, Any]:
         if not self.state_file.is_file():
@@ -171,14 +185,15 @@ class FileIdempotentInbox:
 
 def register_expected_occurrence(store: FileHouseholdStore, occ: ExpectedOccurrence) -> dict[str, Any]:
     """Durably record an expected occurrence (idempotent on occurrence_id + source_revision)."""
-    state = store.load_state()
-    existing = state["occurrences"].get(occ.occurrence_id)
-    if existing and existing.get("source_revision") == occ.source_revision:
-        return dict(existing)
-    rec = asdict(occ)
-    state["occurrences"][occ.occurrence_id] = rec
-    store.save_state(state)
-    return rec
+    with store.state_lock():
+        state = store.load_state()
+        existing = state["occurrences"].get(occ.occurrence_id)
+        if existing and existing.get("source_revision") == occ.source_revision:
+            return dict(existing)
+        rec = asdict(occ)
+        state["occurrences"][occ.occurrence_id] = rec
+        store.save_state(state)
+        return rec
 
 
 def _reconcile_one_occurrence(
@@ -214,6 +229,43 @@ def _reconcile_one_occurrence(
     return ""
 
 
+def _apply_reconcile_outcome(
+    store: FileHouseholdStore, oid: str, expected_eid: str, act: str, *,
+    now_dt: datetime, runtime_version: str, upgraded: bool,
+) -> bool:
+    """Apply a single reconciled transition under state_lock only if effect_id still matches."""
+    if act == "completed_from_reconcile":
+        rec_snap = store.load_state()["occurrences"].get(oid) or {}
+        if rec_snap.get("effect_id") != expected_eid:
+            return False
+        store.persist_receipt(expected_eid, oid, str(rec_snap.get("kind") or "reminder"), recorded_at=now_dt.isoformat())
+    with store.state_lock():
+        fresh = store.load_state()
+        cur = fresh["occurrences"].get(oid)
+        if not cur or cur.get("effect_id") != expected_eid:
+            return False
+        if act in ("completed_from_receipt", "completed_from_reconcile"):
+            receipt = store.load_receipts().get(expected_eid)
+            cur["status"] = "completed"
+            if receipt:
+                cur["receipt_at"] = str(receipt["recorded_at"])
+            cur["reconciled_after_upgrade"] = bool(cur.get("reconciled_after_upgrade") or upgraded)
+            fresh["reconciled_count"] = int(fresh.get("reconciled_count") or 0) + 1
+        elif act == "held_unknown_effect":
+            cur["status"] = "reconciliation_hold"
+            fresh["reconciled_count"] = int(fresh.get("reconciled_count") or 0) + 1
+        elif act == "requeued":
+            cur["status"] = "queued"
+            cur["runtime_version"] = str(runtime_version)
+            cur["reconciled_after_upgrade"] = bool(cur.get("reconciled_after_upgrade") or upgraded)
+            fresh["reconciled_count"] = int(fresh.get("reconciled_count") or 0) + 1
+        elif upgraded:
+            cur["runtime_version"] = str(runtime_version)
+            cur["reconciled_after_upgrade"] = True
+        store.save_state(fresh)
+    return True
+
+
 def reconcile_overdue_jobs(
     store: FileHouseholdStore,
     *,
@@ -221,34 +273,35 @@ def reconcile_overdue_jobs(
     runtime_version: str,
     reconcile_effect_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Reconcile overdue or interrupted jobs without cancelling queued work or blindly retrying unknown effects."""
+    """Reconcile overdue or interrupted jobs without locking across callbacks or clobbering new revisions."""
     now_dt = _parse_utc(now_utc)
-    state = store.load_state()
+    snap = store.load_state()
     receipts = store.load_receipts()
-    upgraded = str(state.get("runtime_version") or "1") != str(runtime_version)
+    upgraded = str(snap.get("runtime_version") or "1") != str(runtime_version)
     completed_from_receipt: list[str] = []
     held_unknown: list[str] = []
     requeued: list[str] = []
-    for oid, rec in state["occurrences"].items():
+    for oid, rec in list(snap["occurrences"].items()):
+        eid = str(rec.get("effect_id") or "")
         act = _reconcile_one_occurrence(
-            oid, rec, now_dt=now_dt, runtime_version=runtime_version,
+            oid, dict(rec), now_dt=now_dt, runtime_version=runtime_version,
             upgraded=upgraded, receipts=receipts, reconcile_effect_fn=reconcile_effect_fn,
         )
+        if not act:
+            continue
+        if not _apply_reconcile_outcome(store, oid, eid, act, now_dt=now_dt, runtime_version=runtime_version, upgraded=upgraded):
+            continue
         if act in ("completed_from_receipt", "completed_from_reconcile"):
-            if act == "completed_from_reconcile":
-                receipt = store.persist_receipt(str(rec["effect_id"]), oid, str(rec["kind"]), recorded_at=now_dt.isoformat())
-                rec["receipt_at"] = str(receipt["recorded_at"])
             completed_from_receipt.append(oid)
-            state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
         elif act == "held_unknown_effect":
             held_unknown.append(oid)
-            state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
         elif act == "requeued":
             requeued.append(oid)
-            state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
-    state["runtime_version"] = str(runtime_version)
-    state["last_heartbeat_at"] = now_dt.isoformat()
-    store.save_state(state)
+    with store.state_lock():
+        fresh = store.load_state()
+        fresh["runtime_version"] = str(runtime_version)
+        fresh["last_heartbeat_at"] = now_dt.isoformat()
+        store.save_state(fresh)
     return {
         "upgraded": upgraded,
         "completed_from_receipt": completed_from_receipt,
@@ -270,18 +323,22 @@ def _check_interrupted_effect(
 
 
 def _merge_occurrence_update(
-    store: FileHouseholdStore, occurrence_id: str, updates: dict[str, Any], *,
-    heartbeat_at: str, inc_dedup: bool = False,
-) -> dict[str, Any]:
-    """Reload latest durable state before saving so concurrent registrations are never overwritten."""
-    fresh = store.load_state()
-    merged_rec = {**(fresh["occurrences"].get(occurrence_id) or {}), **updates}
-    fresh["occurrences"][occurrence_id] = merged_rec
-    if inc_dedup:
-        fresh["deduplicated_count"] = int(fresh.get("deduplicated_count") or 0) + 1
-    fresh["last_heartbeat_at"] = heartbeat_at
-    store.save_state(fresh)
-    return merged_rec
+    store: FileHouseholdStore, occurrence_id: str, expected_effect_id: str,
+    updates: dict[str, Any], *, heartbeat_at: str, inc_dedup: bool = False,
+) -> bool:
+    """Locked read-modify-write updating occurrence_id ONLY if its effect_id still matches expected_effect_id."""
+    with store.state_lock():
+        fresh = store.load_state()
+        cur = fresh["occurrences"].get(occurrence_id)
+        updated = False
+        if isinstance(cur, dict) and cur.get("effect_id") == expected_effect_id:
+            fresh["occurrences"][occurrence_id] = {**cur, **updates}
+            updated = True
+        if inc_dedup:
+            fresh["deduplicated_count"] = int(fresh.get("deduplicated_count") or 0) + 1
+        fresh["last_heartbeat_at"] = heartbeat_at
+        store.save_state(fresh)
+        return updated
 
 
 def _finalize_from_receipt(
@@ -290,7 +347,7 @@ def _finalize_from_receipt(
 ) -> dict[str, Any]:
     receipt = store.persist_receipt(eid, occurrence_id, str(rec["kind"]), recorded_at=ts) if persist else store.load_receipts()[eid]
     _merge_occurrence_update(
-        store, occurrence_id,
+        store, occurrence_id, eid,
         {"status": "completed", "receipt_at": str(receipt["recorded_at"])},
         heartbeat_at=ts, inc_dedup=True,
     )
@@ -320,10 +377,10 @@ def execute_occurrence(
     if prior_outcome == "delivered":
         return _finalize_from_receipt(store, rec, eid, occurrence_id, ts, persist=True)
     if prior_outcome != "not_delivered":
-        _merge_occurrence_update(store, occurrence_id, {"status": "reconciliation_hold"}, heartbeat_at=ts)
+        _merge_occurrence_update(store, occurrence_id, eid, {"status": "reconciliation_hold"}, heartbeat_at=ts)
         return {"ok": False, "reason": "reconciliation_hold", "deduplicated": False, "effect_id": eid, "occurrence_id": occurrence_id}
     next_attempt = int(rec.get("attempt_count") or 0) + 1
-    _merge_occurrence_update(store, occurrence_id, {"status": "running", "attempt_count": next_attempt}, heartbeat_at=ts)
+    _merge_occurrence_update(store, occurrence_id, eid, {"status": "running", "attempt_count": next_attempt}, heartbeat_at=ts)
     payload = {"occurrence_id": occurrence_id, "kind": rec["kind"], "source_revision": rec["source_revision"], "effect_id": eid}
     already_delivered = inbox is not None and inbox.has_delivered(eid)
     if not already_delivered:
@@ -337,7 +394,7 @@ def execute_occurrence(
     if simulate_crash_after_receipt:
         raise RuntimeError("simulated_crash_after_receipt")
     _merge_occurrence_update(
-        store, occurrence_id,
+        store, occurrence_id, eid,
         {"status": "completed", "receipt_at": str(receipt["recorded_at"])},
         heartbeat_at=ts,
     )
