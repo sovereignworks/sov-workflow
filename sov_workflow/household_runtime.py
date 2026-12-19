@@ -1,0 +1,331 @@
+"""OP0: Isolated durable household execution primitives built on SOV-Workflow DBOS."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+HOUSEHOLD_QUEUE_NAME = "household_operator"
+DEFAULT_HOUSEHOLD_SCHEMA = "dbos_household_operator"
+FACTORY_RESERVED_SCHEMAS = frozenset({
+    "dbos_qa", "dbos_sov_qa", "dbos_factory", "dbos_sov_control", "dbos_sov_agile", "public",
+})
+FACTORY_RESERVED_QUEUES = frozenset({"qa_sprints", "council_models", "callable_roles"})
+ALLOWED_OCCURRENCE_KINDS = frozenset({"reminder", "sync"})
+_SCHEMA_NAME_ALLOWED = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _validate_schema_name_local(schema: str) -> str:
+    clean = str(schema or "").strip()
+    if not clean or clean[0].isdigit() or any(c not in _SCHEMA_NAME_ALLOWED for c in clean) or len(clean) > 63:
+        raise ValueError(f"invalid_schema_name:{schema!r}")
+    return clean
+
+
+def _parse_utc(raw: str) -> datetime:
+    text = str(raw or "").strip()
+    norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+    dt = datetime.fromisoformat(norm)
+    if dt.tzinfo is None:
+        raise ValueError(f"naive_timestamp:{text!r}")
+    return dt.astimezone(UTC)
+
+
+def validate_household_isolation(schema: str, queue_name: str) -> tuple[str, str]:
+    """Fail closed if household execution attempts to share a factory schema or queue."""
+    clean_schema = _validate_schema_name_local(schema)
+    clean_queue = str(queue_name or "").strip()
+    if clean_schema in FACTORY_RESERVED_SCHEMAS:
+        raise ValueError(f"household_schema_collides_with_factory:{clean_schema}")
+    if not clean_queue or clean_queue in FACTORY_RESERVED_QUEUES:
+        raise ValueError(f"household_queue_invalid_or_shared:{clean_queue!r}")
+    return clean_schema, clean_queue
+
+
+def make_effect_id(occurrence_id: str, kind: str, source_revision: str) -> str:
+    """Deterministic idempotency key for one expected occurrence revision."""
+    raw = f"{occurrence_id}|{kind}|{source_revision}".encode()
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+@dataclass
+class ExpectedOccurrence:
+    """One scheduled household occurrence tracked independently of worker restarts."""
+
+    occurrence_id: str
+    kind: str
+    due_at: str
+    source_revision: str
+    status: str = "expected"
+    effect_id: str = ""
+    attempt_count: int = 0
+    receipt_at: str = ""
+    runtime_version: str = "1"
+    reconciled_after_upgrade: bool = False
+    meta: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.occurrence_id.strip():
+            raise ValueError("missing_occurrence_id")
+        if self.kind not in ALLOWED_OCCURRENCE_KINDS:
+            raise ValueError(f"invalid_occurrence_kind:{self.kind!r}")
+        _parse_utc(self.due_at)
+        if not str(self.source_revision).strip():
+            raise ValueError("missing_source_revision")
+        if not self.effect_id:
+            self.effect_id = make_effect_id(self.occurrence_id, self.kind, self.source_revision)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+class FileHouseholdStore:
+    """Crash-safe atomic-file durable state store for isolated synthetic execution and host integration."""
+
+    def __init__(self, state_dir: Path, *, schema: str = DEFAULT_HOUSEHOLD_SCHEMA, queue_name: str = HOUSEHOLD_QUEUE_NAME) -> None:
+        self.schema, self.queue_name = validate_household_isolation(schema, queue_name)
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_file = self.state_dir / "household_state.json"
+        self.receipts_file = self.state_dir / "effect_receipts.json"
+        self.health_file = self.state_dir / "health_redacted.json"
+
+    def load_state(self) -> dict[str, Any]:
+        if not self.state_file.is_file():
+            return {"schema": self.schema, "queue_name": self.queue_name, "runtime_version": "1", "occurrences": {}, "deduplicated_count": 0, "reconciled_count": 0, "last_heartbeat_at": ""}
+        return json.loads(self.state_file.read_text(encoding="utf-8"))
+
+    def save_state(self, state: dict[str, Any]) -> None:
+        _atomic_write_json(self.state_file, state)
+
+    def load_receipts(self) -> dict[str, dict[str, Any]]:
+        if not self.receipts_file.is_file():
+            return {}
+        return json.loads(self.receipts_file.read_text(encoding="utf-8"))
+
+    def persist_receipt(self, effect_id: str, occurrence_id: str, kind: str, *, recorded_at: str) -> dict[str, Any]:
+        receipts = self.load_receipts()
+        if effect_id not in receipts:
+            receipts[effect_id] = {"effect_id": effect_id, "occurrence_id": occurrence_id, "kind": kind, "recorded_at": recorded_at}
+            _atomic_write_json(self.receipts_file, receipts)
+            fd = os.open(str(self.state_dir), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return receipts[effect_id]
+
+    def write_health(self, health: dict[str, Any]) -> None:
+        _atomic_write_json(self.health_file, health)
+
+
+def register_expected_occurrence(store: FileHouseholdStore, occ: ExpectedOccurrence) -> dict[str, Any]:
+    """Durably record an expected occurrence (idempotent on occurrence_id + source_revision)."""
+    state = store.load_state()
+    existing = state["occurrences"].get(occ.occurrence_id)
+    if existing and existing.get("source_revision") == occ.source_revision:
+        return dict(existing)
+    rec = asdict(occ)
+    state["occurrences"][occ.occurrence_id] = rec
+    store.save_state(state)
+    return rec
+
+
+def reconcile_overdue_jobs(
+    store: FileHouseholdStore,
+    *,
+    now_utc: str,
+    runtime_version: str,
+) -> dict[str, Any]:
+    """Reconcile overdue or interrupted jobs after restart/upgrade without cancelling queued work."""
+    now_dt = _parse_utc(now_utc)
+    state = store.load_state()
+    receipts = store.load_receipts()
+    upgraded = str(state.get("runtime_version") or "1") != str(runtime_version)
+    completed_from_receipt: list[str] = []
+    requeued: list[str] = []
+    for oid, rec in state["occurrences"].items():
+        if rec.get("status") == "completed":
+            continue
+        eid = str(rec.get("effect_id") or "")
+        if eid in receipts:
+            rec["status"] = "completed"
+            rec["receipt_at"] = str(receipts[eid]["recorded_at"])
+            rec["reconciled_after_upgrade"] = bool(rec.get("reconciled_after_upgrade") or upgraded)
+            completed_from_receipt.append(oid)
+            state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
+            continue
+        if _parse_utc(str(rec["due_at"])) <= now_dt:
+            rec["status"] = "queued"
+            rec["runtime_version"] = str(runtime_version)
+            rec["reconciled_after_upgrade"] = bool(rec.get("reconciled_after_upgrade") or upgraded)
+            requeued.append(oid)
+            state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
+        elif upgraded:
+            rec["runtime_version"] = str(runtime_version)
+            rec["reconciled_after_upgrade"] = True
+    state["runtime_version"] = str(runtime_version)
+    state["last_heartbeat_at"] = now_dt.isoformat()
+    store.save_state(state)
+    return {"upgraded": upgraded, "completed_from_receipt": completed_from_receipt, "requeued": requeued}
+
+
+def execute_occurrence(
+    store: FileHouseholdStore,
+    occurrence_id: str,
+    *,
+    effect_fn: Callable[[dict[str, Any]], Any],
+    now_utc: str | None = None,
+    simulate_crash_before_receipt: bool = False,
+    simulate_crash_after_receipt: bool = False,
+) -> dict[str, Any]:
+    """Execute one occurrence with durable receipt deduplication and crash-hook testability."""
+    ts = now_utc or _utc_now_iso()
+    state = store.load_state()
+    rec = state["occurrences"].get(occurrence_id)
+    if rec is None:
+        raise KeyError(f"unknown_occurrence:{occurrence_id}")
+    eid = str(rec["effect_id"])
+    receipts = store.load_receipts()
+    if eid in receipts:
+        rec["status"] = "completed"
+        rec["receipt_at"] = str(receipts[eid]["recorded_at"])
+        state["deduplicated_count"] = int(state.get("deduplicated_count") or 0) + 1
+        state["last_heartbeat_at"] = ts
+        store.save_state(state)
+        return {"ok": True, "deduplicated": True, "effect_id": eid, "occurrence_id": occurrence_id}
+    rec["status"] = "running"
+    rec["attempt_count"] = int(rec.get("attempt_count") or 0) + 1
+    state["last_heartbeat_at"] = ts
+    store.save_state(state)
+    effect_fn({"occurrence_id": occurrence_id, "kind": rec["kind"], "source_revision": rec["source_revision"], "effect_id": eid})
+    if simulate_crash_before_receipt:
+        raise RuntimeError("simulated_crash_before_receipt")
+    receipt = store.persist_receipt(eid, occurrence_id, str(rec["kind"]), recorded_at=ts)
+    if simulate_crash_after_receipt:
+        raise RuntimeError("simulated_crash_after_receipt")
+    rec["status"] = "completed"
+    rec["receipt_at"] = str(receipt["recorded_at"])
+    state["last_heartbeat_at"] = ts
+    store.save_state(state)
+    return {"ok": True, "deduplicated": False, "effect_id": eid, "occurrence_id": occurrence_id}
+
+
+def build_redacted_health(store: FileHouseholdStore, *, now_utc: str) -> dict[str, Any]:
+    """Emit redacted operational counts only — zero occurrence payloads or household content."""
+    now_dt = _parse_utc(now_utc)
+    state = store.load_state()
+    occs = list((state.get("occurrences") or {}).values())
+    counts = {"expected": 0, "queued": 0, "running": 0, "completed": 0, "overdue": 0}
+    for rec in occs:
+        st = str(rec.get("status") or "expected")
+        if st in counts:
+            counts[st] += 1
+        if st != "completed" and _parse_utc(str(rec["due_at"])) <= now_dt:
+            counts["overdue"] += 1
+    health = {
+        "ok": counts["overdue"] == 0,
+        "schema": state["schema"],
+        "queue_name": state["queue_name"],
+        "runtime_version": str(state.get("runtime_version") or "1"),
+        "last_heartbeat_at": str(state.get("last_heartbeat_at") or ""),
+        "expected_count": len(occs),
+        "queued_count": counts["queued"],
+        "running_count": counts["running"],
+        "completed_count": counts["completed"],
+        "overdue_count": counts["overdue"],
+        "deduplicated_count": int(state.get("deduplicated_count") or 0),
+        "reconciled_count": int(state.get("reconciled_count") or 0),
+    }
+    store.write_health(health)
+    return health
+
+
+def _load_detector_inputs(state_dir: Path, now_utc: str) -> tuple[dict[str, Any], dict[str, Any], datetime, str | None]:
+    state_path = state_dir / "household_state.json"
+    receipts_path = state_dir / "effect_receipts.json"
+    if not state_path.is_file():
+        return {}, {}, datetime.now(UTC), "snapshot_missing"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        receipts = json.loads(receipts_path.read_text(encoding="utf-8")) if receipts_path.is_file() else {}
+        return state, receipts, _parse_utc(now_utc), None
+    except (OSError, ValueError):
+        return {}, {}, datetime.now(UTC), "snapshot_invalid"
+
+
+def _collect_missed(occs: dict[str, Any], receipts: dict[str, Any], now_dt: datetime, grace_s: float) -> list[dict[str, Any]]:
+    missed: list[dict[str, Any]] = []
+    for oid, rec in occs.items():
+        if rec.get("status") == "completed" or str(rec.get("effect_id") or "") in receipts:
+            continue
+        overdue_s = (now_dt - _parse_utc(str(rec["due_at"]))).total_seconds()
+        if overdue_s > grace_s:
+            missed.append({"occurrence_id": oid, "kind": str(rec.get("kind") or ""), "due_at": str(rec["due_at"]), "overdue_s": round(overdue_s, 1)})
+    return missed
+
+
+def detect_missed_runs(
+    state_dir: Path,
+    *,
+    now_utc: str,
+    grace_s: float = 300.0,
+    heartbeat_max_age_s: float = 900.0,
+) -> dict[str, Any]:
+    """Independent missed-run detector reading persisted files outside the worker process."""
+    state, receipts, now_dt, err = _load_detector_inputs(Path(state_dir), now_utc)
+    if err is not None:
+        return {"ok": False, "reason": err, "worker_heartbeat_stale": True, "missed_occurrences": []}
+    hb_raw = str(state.get("last_heartbeat_at") or "").strip()
+    hb_stale = (not hb_raw) or ((now_dt - _parse_utc(hb_raw)).total_seconds() > heartbeat_max_age_s)
+    missed = _collect_missed(state.get("occurrences") or {}, receipts, now_dt, grace_s)
+    healthy = (not hb_stale) and (not missed)
+    return {"ok": healthy, "reason": "ok" if healthy else "missed_or_stale", "worker_heartbeat_stale": hb_stale, "missed_occurrences": missed}
+
+
+def launch_household_dbos(
+    *,
+    dsn: str | None = None,
+    dsn_file: str | Path | None = None,
+    schema: str = DEFAULT_HOUSEHOLD_SCHEMA,
+    queue_name: str = HOUSEHOLD_QUEUE_NAME,
+    app_version: str = "household-v1",
+    concurrency: int = 1,
+):
+    """Launch isolated household DBOSRuntime + dedicated queue (never shares factory schemas/queues)."""
+    from .runtime import launch_service_dbos, make_queue
+
+    clean_schema, clean_queue = validate_household_isolation(schema, queue_name)
+    rt = launch_service_dbos(
+        "household-operator",
+        dsn=dsn,
+        dsn_file=dsn_file,
+        schema=clean_schema,
+        app_version=app_version,
+    )
+    queue = make_queue(clean_queue, partition_concurrency=1, global_concurrency=max(1, int(concurrency)))
+    return rt, queue

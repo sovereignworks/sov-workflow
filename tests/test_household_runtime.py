@@ -1,0 +1,134 @@
+"""OP0 synthetic tests: isolated household durability, crash recovery, upgrade safety, and missed-run detection."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from sov_workflow.household_runtime import (
+    DEFAULT_HOUSEHOLD_SCHEMA,
+    HOUSEHOLD_QUEUE_NAME,
+    ExpectedOccurrence,
+    FileHouseholdStore,
+    build_redacted_health,
+    detect_missed_runs,
+    execute_occurrence,
+    reconcile_overdue_jobs,
+    register_expected_occurrence,
+    validate_household_isolation,
+)
+
+
+class TestHouseholdRuntime(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.td = Path(self._td.name)
+        self.store = FileHouseholdStore(self.td / "household_state")
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_isolation_rejects_factory_schemas_and_queues(self) -> None:
+        self.assertEqual(
+            validate_household_isolation(DEFAULT_HOUSEHOLD_SCHEMA, HOUSEHOLD_QUEUE_NAME),
+            (DEFAULT_HOUSEHOLD_SCHEMA, HOUSEHOLD_QUEUE_NAME),
+        )
+        for bad_schema in ("dbos_qa", "dbos_factory", "dbos_sov_control", "public"):
+            with self.assertRaises(ValueError):
+                validate_household_isolation(bad_schema, HOUSEHOLD_QUEUE_NAME)
+        for bad_queue in ("qa_sprints", "council_models", "callable_roles", ""):
+            with self.assertRaises(ValueError):
+                validate_household_isolation(DEFAULT_HOUSEHOLD_SCHEMA, bad_queue)
+
+    def test_reminder_and_sync_survive_crash_before_and_after_receipt_without_repeat_effect(self) -> None:
+        rem = ExpectedOccurrence(
+            occurrence_id="occ-rem-1", kind="reminder", due_at="2026-12-19T10:00:00Z",
+            source_revision="rev-1", meta={"private_note": "MUST_NOT_LEAK_TO_HEALTH"},
+        )
+        sync = ExpectedOccurrence(
+            occurrence_id="occ-sync-1", kind="sync", due_at="2026-12-19T10:05:00Z",
+            source_revision="rev-1", meta={"account": "SECRET_ACCT_123"},
+        )
+        register_expected_occurrence(self.store, rem)
+        register_expected_occurrence(self.store, sync)
+        # Re-registering same revision is idempotent.
+        register_expected_occurrence(self.store, rem)
+
+        effects: list[str] = []
+
+        # 1. Crash BEFORE receipt persistence on reminder: restart reconciles and completes it cleanly.
+        with self.assertRaisesRegex(RuntimeError, "simulated_crash_before_receipt"):
+            execute_occurrence(
+                self.store, "occ-rem-1",
+                effect_fn=lambda e: effects.append(f"rem:{e['effect_id']}"),
+                now_utc="2026-12-19T10:01:00Z",
+                simulate_crash_before_receipt=True,
+            )
+        rec_after_crash1 = reconcile_overdue_jobs(self.store, now_utc="2026-12-19T10:10:00Z", runtime_version="2")
+        self.assertTrue(rec_after_crash1["upgraded"])
+        self.assertEqual(set(rec_after_crash1["requeued"]), {"occ-rem-1", "occ-sync-1"})
+        res_rem = execute_occurrence(
+            self.store, "occ-rem-1",
+            effect_fn=lambda e: effects.append(f"rem:{e['effect_id']}"),
+            now_utc="2026-12-19T10:11:00Z",
+        )
+        self.assertFalse(res_rem["deduplicated"])
+
+        # 2. Crash AFTER receipt persistence on sync: restart sees receipt and NEVER repeats effect.
+        with self.assertRaisesRegex(RuntimeError, "simulated_crash_after_receipt"):
+            execute_occurrence(
+                self.store, "occ-sync-1",
+                effect_fn=lambda e: effects.append(f"sync:{e['effect_id']}"),
+                now_utc="2026-12-19T10:12:00Z",
+                simulate_crash_after_receipt=True,
+            )
+        rec_after_crash2 = reconcile_overdue_jobs(self.store, now_utc="2026-12-19T10:15:00Z", runtime_version="3")
+        self.assertEqual(rec_after_crash2["completed_from_receipt"], ["occ-sync-1"])
+        self.assertEqual(rec_after_crash2["requeued"], [])
+        res_sync_replay = execute_occurrence(
+            self.store, "occ-sync-1",
+            effect_fn=lambda e: effects.append(f"sync_repeat:{e['effect_id']}"),
+            now_utc="2026-12-19T10:16:00Z",
+        )
+        self.assertTrue(res_sync_replay["deduplicated"])
+        self.assertEqual(len([e for e in effects if e.startswith("sync:")]), 1)
+        self.assertEqual([e for e in effects if e.startswith("sync_repeat:")], [])
+
+        # 3. Redacted health emits counts only — zero private notes or account secrets.
+        health = build_redacted_health(self.store, now_utc="2026-12-19T10:16:00Z")
+        self.assertTrue(health["ok"])
+        self.assertEqual((health["completed_count"], health["overdue_count"], health["deduplicated_count"]), (2, 0, 1))
+        blob = json.dumps(health)
+        self.assertNotIn("MUST_NOT_LEAK_TO_HEALTH", blob)
+        self.assertNotIn("SECRET_ACCT_123", blob)
+
+    def test_upgrade_preserves_future_queued_work_and_independent_missed_run_detector(self) -> None:
+        future_occ = ExpectedOccurrence(
+            occurrence_id="occ-future", kind="reminder", due_at="2026-12-19T15:00:00Z", source_revision="r1",
+        )
+        overdue_occ = ExpectedOccurrence(
+            occurrence_id="occ-late", kind="sync", due_at="2026-12-19T10:00:00Z", source_revision="r1",
+        )
+        register_expected_occurrence(self.store, future_occ)
+        register_expected_occurrence(self.store, overdue_occ)
+        reconcile_overdue_jobs(self.store, now_utc="2026-12-19T10:01:00Z", runtime_version="2")
+        st = self.store.load_state()
+        self.assertEqual(st["occurrences"]["occ-future"]["runtime_version"], "2")
+        self.assertTrue(st["occurrences"]["occ-future"]["reconciled_after_upgrade"])
+        self.assertNotEqual(st["occurrences"]["occ-future"]["status"], "cancelled")
+
+        # Independent detector flags both missed overdue occurrence and stale worker heartbeat.
+        det = detect_missed_runs(self.store.state_dir, now_utc="2026-12-19T10:30:00Z", grace_s=300.0, heartbeat_max_age_s=600.0)
+        self.assertFalse(det["ok"])
+        self.assertTrue(det["worker_heartbeat_stale"])
+        self.assertEqual([m["occurrence_id"] for m in det["missed_occurrences"]], ["occ-late"])
+
+        # Missing snapshot directory fails closed.
+        missing = detect_missed_runs(self.td / "does_not_exist", now_utc="2026-12-19T10:30:00Z")
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["reason"], "snapshot_missing")
+
+
+if __name__ == "__main__":
+    unittest.main()
