@@ -226,7 +226,32 @@ def _reconcile_one_occurrence(
     if upgraded:
         rec["runtime_version"] = str(runtime_version)
         rec["reconciled_after_upgrade"] = True
+        return "upgraded"
     return ""
+
+
+def _mutate_reconcile_entry(
+    cur: dict[str, Any], act: str, *, receipt: dict[str, Any] | None,
+    runtime_version: str, upgraded: bool,
+) -> int:
+    if act in ("completed_from_receipt", "completed_from_reconcile"):
+        cur["status"] = "completed"
+        if receipt:
+            cur["receipt_at"] = str(receipt["recorded_at"])
+        cur["reconciled_after_upgrade"] = bool(cur.get("reconciled_after_upgrade") or upgraded)
+        return 1
+    if act == "held_unknown_effect":
+        cur["status"] = "reconciliation_hold"
+        return 1
+    if act == "requeued":
+        cur["status"] = "queued"
+        cur["runtime_version"] = str(runtime_version)
+        cur["reconciled_after_upgrade"] = bool(cur.get("reconciled_after_upgrade") or upgraded)
+        return 1
+    if act == "upgraded" or upgraded:
+        cur["runtime_version"] = str(runtime_version)
+        cur["reconciled_after_upgrade"] = True
+    return 0
 
 
 def _apply_reconcile_outcome(
@@ -244,24 +269,9 @@ def _apply_reconcile_outcome(
         cur = fresh["occurrences"].get(oid)
         if not cur or cur.get("effect_id") != expected_eid:
             return False
-        if act in ("completed_from_receipt", "completed_from_reconcile"):
-            receipt = store.load_receipts().get(expected_eid)
-            cur["status"] = "completed"
-            if receipt:
-                cur["receipt_at"] = str(receipt["recorded_at"])
-            cur["reconciled_after_upgrade"] = bool(cur.get("reconciled_after_upgrade") or upgraded)
-            fresh["reconciled_count"] = int(fresh.get("reconciled_count") or 0) + 1
-        elif act == "held_unknown_effect":
-            cur["status"] = "reconciliation_hold"
-            fresh["reconciled_count"] = int(fresh.get("reconciled_count") or 0) + 1
-        elif act == "requeued":
-            cur["status"] = "queued"
-            cur["runtime_version"] = str(runtime_version)
-            cur["reconciled_after_upgrade"] = bool(cur.get("reconciled_after_upgrade") or upgraded)
-            fresh["reconciled_count"] = int(fresh.get("reconciled_count") or 0) + 1
-        elif upgraded:
-            cur["runtime_version"] = str(runtime_version)
-            cur["reconciled_after_upgrade"] = True
+        receipt = store.load_receipts().get(expected_eid)
+        delta = _mutate_reconcile_entry(cur, act, receipt=receipt, runtime_version=runtime_version, upgraded=upgraded)
+        fresh["reconciled_count"] = int(fresh.get("reconciled_count") or 0) + delta
         store.save_state(fresh)
     return True
 
