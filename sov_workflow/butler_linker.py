@@ -83,7 +83,7 @@ class LinkProposal:
 
 
 def _dedup_fingerprint(ev: DeltaEvent) -> str:
-    key = ev.txn_key or ev.appointment_key or ev.thread_key or ev.evidence_id
+    key = ev.txn_key or ev.appointment_key or ev.evidence_id
     blob = f"{ev.event_kind}|{ev.source_feed}|{key}|{ev.status}|{ev.occurred_at}|{ev.real_date or ''}"
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:20]
 
@@ -194,11 +194,21 @@ def _classify_fresh_event(
             action="needs_review", target_matter_id=None, candidate_matter_ids=candidates,
             reasons=[*reasons, "multiple_matter_matches"], real_date=ev.real_date, stale_feed=stale,
         )
+    is_cancel = ev.status == "cancelled"
+    out_date = None if is_cancel else ev.real_date
     if len(candidates) == 1:
+        r_list = [*reasons, "appointment_cancelled"] if is_cancel else [*reasons, "unique_matter_match"]
         return LinkProposal(
             proposal_id=_proposal_id(ev), evidence_id=ev.evidence_id, event_kind=ev.event_kind,
             action="link_existing", target_matter_id=candidates[0], candidate_matter_ids=candidates,
-            reasons=[*reasons, "unique_matter_match"], real_date=ev.real_date, stale_feed=stale,
+            reasons=r_list, real_date=out_date, stale_feed=stale,
+        )
+    if is_cancel:
+        return LinkProposal(
+            proposal_id=_proposal_id(ev), evidence_id=ev.evidence_id, event_kind=ev.event_kind,
+            action="needs_review" if stale else "superseded_cancelled",
+            target_matter_id=None, candidate_matter_ids=[],
+            reasons=[*reasons, "unmatched_cancelled_appointment"], real_date=None, stale_feed=stale,
         )
     if ev.noise_tag:
         return LinkProposal(

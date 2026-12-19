@@ -87,6 +87,21 @@ class TestButlerLinker(unittest.TestCase):
         self.assertFalse(p2.autonomous_write)
         self.assertIn("appointment_cancelled_supersedes_pending", p2.reasons)
 
+    def test_distinct_emails_in_same_thread_and_unmatched_fresh_cancel(self) -> None:
+        m = [MatterRef(matter_id="M-A"), MatterRef(matter_id="M-B")]
+        emails = [
+            DeltaEvent(evidence_id="ev-A", event_kind="email", source_feed="mail", occurred_at="2026-12-19T17:00:00Z", freshness_at=self.fresh, thread_key="thr:shared", matter_hints=("M-A",), real_date="2026-12-21"),
+            DeltaEvent(evidence_id="ev-B", event_kind="email", source_feed="mail", occurred_at="2026-12-19T17:00:00Z", freshness_at=self.fresh, thread_key="thr:shared", matter_hints=("M-B",), real_date="2026-12-21"),
+        ]
+        res = link_delta_events(emails, m, now_utc=self.now)
+        self.assertEqual([(p.evidence_id, p.target_matter_id, p.deduplicated) for p in res], [("ev-A", "M-A", False), ("ev-B", "M-B", False)])
+
+        cancel_only = link_delta_events(
+            [DeltaEvent(evidence_id="ev-co", event_kind="calendar", source_feed="cal", occurred_at="2026-12-19T17:00:00Z", freshness_at=self.fresh, status="cancelled", appointment_key="appt:orphan", real_date="2026-12-25")],
+            m, now_utc=self.now,
+        )
+        self.assertEqual((cancel_only[0].action, cancel_only[0].real_date, cancel_only[0].guessed_closure), ("superseded_cancelled", None, False))
+
 
 if __name__ == "__main__":
     unittest.main()

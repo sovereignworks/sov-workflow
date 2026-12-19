@@ -35,10 +35,10 @@ class TestHouseholdRuntime(unittest.TestCase):
             validate_household_isolation(DEFAULT_HOUSEHOLD_SCHEMA, HOUSEHOLD_QUEUE_NAME),
             (DEFAULT_HOUSEHOLD_SCHEMA, HOUSEHOLD_QUEUE_NAME),
         )
-        for bad_schema in ("dbos_qa", "dbos_factory", "dbos_sov_control", "public"):
+        for bad_schema in ("dbos_qa", "dbos_factory", "dbos_sov_control", "public", "wf_qa_abc", "dbos_qa_x"):
             with self.assertRaises(ValueError):
                 validate_household_isolation(bad_schema, HOUSEHOLD_QUEUE_NAME)
-        for bad_queue in ("qa_sprints", "council_models", "callable_roles", ""):
+        for bad_queue in ("qa_sprints", "qa_sprints_abc", "council_models", "callable_roles", ""):
             with self.assertRaises(ValueError):
                 validate_household_isolation(DEFAULT_HOUSEHOLD_SCHEMA, bad_queue)
 
@@ -135,6 +135,39 @@ class TestHouseholdRuntime(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "reconciliation_hold")
         self.assertEqual(len(fired), 1)
+
+    def test_r1_reconcile_persists_receipt_failed_effect_retries_and_concurrent_registration_preserved(self) -> None:
+        # 1. Reconcile confirming "delivered" persists receipt so subsequent execution never repeats.
+        occ = ExpectedOccurrence(occurrence_id="occ-rec", kind="reminder", due_at="2026-12-19T10:00:00Z", source_revision="r1")
+        register_expected_occurrence(self.store, occ)
+        fired: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "simulated_crash_before_receipt"):
+            execute_occurrence(self.store, "occ-rec", effect_fn=lambda e: fired.append(e["effect_id"]), now_utc="2026-12-19T10:01:00Z", simulate_crash_before_receipt=True)
+        rec = reconcile_overdue_jobs(self.store, now_utc="2026-12-19T10:05:00Z", runtime_version="2", reconcile_effect_fn=lambda _eid: "delivered")
+        self.assertEqual(rec["completed_from_receipt"], ["occ-rec"])
+        self.assertIn(occ.effect_id, self.store.load_receipts())
+        replay = execute_occurrence(self.store, "occ-rec", effect_fn=lambda e: fired.append("DUP"), now_utc="2026-12-19T10:06:00Z")
+        self.assertTrue(replay["deduplicated"])
+        self.assertEqual(len(fired), 1)
+
+        # 2. Failed effect callback does not poison inbox, so clean retry runs once.
+        occ2 = ExpectedOccurrence(occurrence_id="occ-fail", kind="sync", due_at="2026-12-19T10:00:00Z", source_revision="r1")
+        register_expected_occurrence(self.store, occ2)
+        inbox = FileIdempotentInbox(self.td / "household_state" / "retry_inbox.json")
+        with self.assertRaises(ValueError):
+            execute_occurrence(self.store, "occ-fail", inbox=inbox, effect_fn=lambda _e: (_ for _ in ()).throw(ValueError("boom")), now_utc="2026-12-19T10:01:00Z")
+        self.assertFalse(inbox.has_delivered(occ2.effect_id))
+        retried: list[str] = []
+        ok_res = execute_occurrence(self.store, "occ-fail", inbox=inbox, effect_fn=lambda e: retried.append(e["effect_id"]), reconcile_effect_fn=lambda _eid: "not_delivered", now_utc="2026-12-19T10:02:00Z")
+        self.assertTrue(ok_res["ok"] and not ok_res["deduplicated"])
+        self.assertEqual(len(retried), 1)
+
+        # 3. Registering occurrence B inside A's callback is preserved on A's final state save.
+        occ_a = ExpectedOccurrence(occurrence_id="occ-a", kind="reminder", due_at="2026-12-19T10:00:00Z", source_revision="r1")
+        occ_b = ExpectedOccurrence(occurrence_id="occ-b", kind="sync", due_at="2026-12-19T11:00:00Z", source_revision="r1")
+        register_expected_occurrence(self.store, occ_a)
+        execute_occurrence(self.store, "occ-a", effect_fn=lambda _e: register_expected_occurrence(self.store, occ_b), now_utc="2026-12-19T10:03:00Z")
+        self.assertIn("occ-b", self.store.load_state()["occurrences"])
 
     def test_upgrade_preserves_future_queued_work_and_independent_missed_run_detector(self) -> None:
         future_occ = ExpectedOccurrence(
