@@ -11,6 +11,7 @@ from sov_workflow.household_runtime import (
     HOUSEHOLD_QUEUE_NAME,
     ExpectedOccurrence,
     FileHouseholdStore,
+    FileIdempotentInbox,
     build_redacted_health,
     detect_missed_runs,
     execute_occurrence,
@@ -56,38 +57,55 @@ class TestHouseholdRuntime(unittest.TestCase):
         register_expected_occurrence(self.store, rem)
 
         effects: list[str] = []
+        inbox_path = self.td / "household_state" / "inbox.json"
+        inbox1 = FileIdempotentInbox(inbox_path)
 
-        # 1. Crash BEFORE receipt persistence on reminder: restart reconciles and completes it cleanly.
+        # 1. Crash BEFORE receipt persistence on reminder using persisted idempotent inbox:
+        # reopen store + inbox, reconcile, and retry -> STRICTLY ONE observable effect.
         with self.assertRaisesRegex(RuntimeError, "simulated_crash_before_receipt"):
             execute_occurrence(
                 self.store, "occ-rem-1",
+                inbox=inbox1,
                 effect_fn=lambda e: effects.append(f"rem:{e['effect_id']}"),
                 now_utc="2026-12-19T10:01:00Z",
                 simulate_crash_before_receipt=True,
             )
-        rec_after_crash1 = reconcile_overdue_jobs(self.store, now_utc="2026-12-19T10:10:00Z", runtime_version="2")
+        reopened = FileHouseholdStore(self.td / "household_state")
+        inbox2 = FileIdempotentInbox(inbox_path)
+        rec_after_crash1 = reconcile_overdue_jobs(
+            reopened, now_utc="2026-12-19T10:10:00Z", runtime_version="2",
+            reconcile_effect_fn=lambda eid: "delivered" if inbox2.has_delivered(eid) else "unknown",
+        )
         self.assertTrue(rec_after_crash1["upgraded"])
-        self.assertEqual(set(rec_after_crash1["requeued"]), {"occ-rem-1", "occ-sync-1"})
+        self.assertEqual(rec_after_crash1["completed_from_receipt"], ["occ-rem-1"])
+        self.assertEqual(rec_after_crash1["requeued"], ["occ-sync-1"])
         res_rem = execute_occurrence(
-            self.store, "occ-rem-1",
-            effect_fn=lambda e: effects.append(f"rem:{e['effect_id']}"),
+            reopened, "occ-rem-1",
+            inbox=inbox2,
+            effect_fn=lambda e: effects.append(f"rem_dup:{e['effect_id']}"),
             now_utc="2026-12-19T10:11:00Z",
         )
-        self.assertFalse(res_rem["deduplicated"])
+        self.assertTrue(res_rem["deduplicated"])
+        self.assertEqual(len([e for e in effects if e.startswith("rem:")]), 1)
+        self.assertEqual([e for e in effects if e.startswith("rem_dup:")], [])
+        self.assertEqual(len(inbox2.load()), 1)
 
-        # 2. Crash AFTER receipt persistence on sync: restart sees receipt and NEVER repeats effect.
+        # 2. Crash AFTER receipt persistence on sync: reopen sees receipt and NEVER repeats effect.
         with self.assertRaisesRegex(RuntimeError, "simulated_crash_after_receipt"):
             execute_occurrence(
-                self.store, "occ-sync-1",
+                reopened, "occ-sync-1",
+                inbox=inbox2,
                 effect_fn=lambda e: effects.append(f"sync:{e['effect_id']}"),
                 now_utc="2026-12-19T10:12:00Z",
                 simulate_crash_after_receipt=True,
             )
-        rec_after_crash2 = reconcile_overdue_jobs(self.store, now_utc="2026-12-19T10:15:00Z", runtime_version="3")
+        reopened2 = FileHouseholdStore(self.td / "household_state")
+        rec_after_crash2 = reconcile_overdue_jobs(reopened2, now_utc="2026-12-19T10:15:00Z", runtime_version="3")
         self.assertEqual(rec_after_crash2["completed_from_receipt"], ["occ-sync-1"])
         self.assertEqual(rec_after_crash2["requeued"], [])
         res_sync_replay = execute_occurrence(
-            self.store, "occ-sync-1",
+            reopened2, "occ-sync-1",
+            inbox=inbox2,
             effect_fn=lambda e: effects.append(f"sync_repeat:{e['effect_id']}"),
             now_utc="2026-12-19T10:16:00Z",
         )
@@ -96,12 +114,27 @@ class TestHouseholdRuntime(unittest.TestCase):
         self.assertEqual([e for e in effects if e.startswith("sync_repeat:")], [])
 
         # 3. Redacted health emits counts only — zero private notes or account secrets.
-        health = build_redacted_health(self.store, now_utc="2026-12-19T10:16:00Z")
+        health = build_redacted_health(reopened2, now_utc="2026-12-19T10:16:00Z")
         self.assertTrue(health["ok"])
-        self.assertEqual((health["completed_count"], health["overdue_count"], health["deduplicated_count"]), (2, 0, 1))
+        self.assertEqual((health["completed_count"], health["overdue_count"], health["deduplicated_count"]), (2, 0, 2))
         blob = json.dumps(health)
         self.assertNotIn("MUST_NOT_LEAK_TO_HEALTH", blob)
         self.assertNotIn("SECRET_ACCT_123", blob)
+
+    def test_crash_before_receipt_without_inbox_enters_reconciliation_hold(self) -> None:
+        occ = ExpectedOccurrence(occurrence_id="occ-unk", kind="reminder", due_at="2026-12-19T10:00:00Z", source_revision="r1")
+        register_expected_occurrence(self.store, occ)
+        fired: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "simulated_crash_before_receipt"):
+            execute_occurrence(self.store, "occ-unk", effect_fn=lambda e: fired.append(e["effect_id"]), now_utc="2026-12-19T10:01:00Z", simulate_crash_before_receipt=True)
+        reopened = FileHouseholdStore(self.td / "household_state")
+        rec = reconcile_overdue_jobs(reopened, now_utc="2026-12-19T10:05:00Z", runtime_version="2")
+        self.assertEqual(rec["held_unknown_effect"], ["occ-unk"])
+        self.assertEqual(rec["requeued"], [])
+        res = execute_occurrence(reopened, "occ-unk", effect_fn=lambda e: fired.append("DUP"), now_utc="2026-12-19T10:06:00Z")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "reconciliation_hold")
+        self.assertEqual(len(fired), 1)
 
     def test_upgrade_preserves_future_queued_work_and_independent_missed_run_detector(self) -> None:
         future_occ = ExpectedOccurrence(

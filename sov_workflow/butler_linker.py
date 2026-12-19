@@ -128,6 +128,16 @@ def _record_link_keys(
         prior_by_appt[ev.appointment_key] = proposal
 
 
+@dataclass
+class LinkerState:
+    """Durable state preserved across separate sync calls for dedup and supersession."""
+
+    seen_evidence: dict[str, LinkProposal] = field(default_factory=dict)
+    seen_fps: dict[str, LinkProposal] = field(default_factory=dict)
+    prior_by_txn: dict[str, LinkProposal] = field(default_factory=dict)
+    prior_by_appt: dict[str, LinkProposal] = field(default_factory=dict)
+
+
 def _proposal_from_prior(
     ev: DeltaEvent,
     prior: LinkProposal,
@@ -135,16 +145,25 @@ def _proposal_from_prior(
     reason: str,
     stale: bool,
 ) -> LinkProposal:
-    reasons = [reason, *(["stale_feed"] if stale else [])]
+    is_cancel = ev.status == "cancelled"
+    action = prior.action
+    out_reason = reason
+    if is_cancel and prior.action == "new_matter":
+        action = "needs_review" if stale else "superseded_cancelled"
+        out_reason = "appointment_cancelled_supersedes_pending"
+    elif is_cancel and prior.action == "link_existing":
+        out_reason = "appointment_cancelled"
+    reasons = [out_reason, *(["stale_feed"] if stale else [])]
+    real_date = None if is_cancel else ev.real_date
     return LinkProposal(
         proposal_id=_proposal_id(ev),
         evidence_id=ev.evidence_id,
         event_kind=ev.event_kind,
-        action=prior.action,
+        action=action,
         target_matter_id=prior.target_matter_id,
         candidate_matter_ids=list(prior.candidate_matter_ids),
         reasons=reasons,
-        real_date=ev.real_date if ev.real_date is not None else prior.real_date,
+        real_date=real_date,
         stale_feed=stale,
         supersedes_evidence_id=prior.evidence_id,
     )
@@ -200,31 +219,29 @@ def link_delta_events(
     *,
     now_utc: str,
     feed_max_age_s: float = DEFAULT_FEED_MAX_AGE_S,
+    state: LinkerState | None = None,
 ) -> list[LinkProposal]:
     """Deterministically link opaque delta events to Matters; never mutates Matters or guesses closures/dates."""
     now_dt = _parse_utc(now_utc)
     if now_dt is None:
         raise ValueError(f"invalid_now_utc:{now_utc!r}")
-    seen_evidence: dict[str, LinkProposal] = {}
-    seen_fps: dict[str, LinkProposal] = {}
-    prior_by_txn: dict[str, LinkProposal] = {}
-    prior_by_appt: dict[str, LinkProposal] = {}
+    st = state if state is not None else LinkerState()
     proposals: list[LinkProposal] = []
     for ev in events:
         fp = _dedup_fingerprint(ev)
-        dup = seen_evidence.get(ev.evidence_id) or seen_fps.get(fp)
+        dup = st.seen_evidence.get(ev.evidence_id) or st.seen_fps.get(fp)
         if dup is not None:
             proposals.append(LinkProposal(**{**dup.__dict__, "deduplicated": True, "reasons": [*dup.reasons, "duplicate_replayed"]}))
             continue
         stale = _is_feed_stale(ev.freshness_at, now_dt, feed_max_age_s)
-        if ev.txn_key and ev.status == "posted" and ev.txn_key in prior_by_txn:
-            prop = _proposal_from_prior(ev, prior_by_txn[ev.txn_key], reason="pending_to_posted", stale=stale)
-        elif ev.appointment_key and ev.appointment_key in prior_by_appt and ev.status in ("updated", "cancelled"):
-            prop = _proposal_from_prior(ev, prior_by_appt[ev.appointment_key], reason=f"appointment_{ev.status}", stale=stale)
+        if ev.txn_key and ev.status == "posted" and ev.txn_key in st.prior_by_txn:
+            prop = _proposal_from_prior(ev, st.prior_by_txn[ev.txn_key], reason="pending_to_posted", stale=stale)
+        elif ev.appointment_key and ev.appointment_key in st.prior_by_appt and ev.status in ("updated", "cancelled"):
+            prop = _proposal_from_prior(ev, st.prior_by_appt[ev.appointment_key], reason=f"appointment_{ev.status}", stale=stale)
         else:
             prop = _classify_fresh_event(ev, _match_matters(ev, matters), stale=stale)
-        seen_evidence[ev.evidence_id] = prop
-        seen_fps[fp] = prop
-        _record_link_keys(ev, prop, prior_by_txn, prior_by_appt)
+        st.seen_evidence[ev.evidence_id] = prop
+        st.seen_fps[fp] = prop
+        _record_link_keys(ev, prop, st.prior_by_txn, st.prior_by_appt)
         proposals.append(prop)
     return proposals

@@ -143,6 +143,30 @@ class FileHouseholdStore:
         _atomic_write_json(self.health_file, health)
 
 
+class FileIdempotentInbox:
+    """Persisted idempotent destination/inbox keyed by effect_id (at-most-once observable effect)."""
+
+    def __init__(self, inbox_file: Path) -> None:
+        self.inbox_file = Path(inbox_file)
+
+    def load(self) -> dict[str, dict[str, Any]]:
+        if not self.inbox_file.is_file():
+            return {}
+        return json.loads(self.inbox_file.read_text(encoding="utf-8"))
+
+    def has_delivered(self, effect_id: str) -> bool:
+        return effect_id in self.load()
+
+    def deliver(self, effect_id: str, payload: dict[str, Any]) -> bool:
+        """Record effect_id exactly once; returns True only on first observable delivery."""
+        rows = self.load()
+        if effect_id in rows:
+            return False
+        rows[effect_id] = dict(payload)
+        _atomic_write_json(self.inbox_file, rows)
+        return True
+
+
 def register_expected_occurrence(store: FileHouseholdStore, occ: ExpectedOccurrence) -> dict[str, Any]:
     """Durably record an expected occurrence (idempotent on occurrence_id + source_revision)."""
     state = store.load_state()
@@ -155,74 +179,140 @@ def register_expected_occurrence(store: FileHouseholdStore, occ: ExpectedOccurre
     return rec
 
 
+def _reconcile_one_occurrence(
+    oid: str, rec: dict[str, Any], *, now_dt: datetime, runtime_version: str,
+    upgraded: bool, receipts: dict[str, dict[str, Any]],
+    reconcile_effect_fn: Callable[[str], str] | None,
+) -> str:
+    if rec.get("status") == "completed":
+        return ""
+    eid = str(rec.get("effect_id") or "")
+    if eid in receipts:
+        rec["status"] = "completed"
+        rec["receipt_at"] = str(receipts[eid]["recorded_at"])
+        rec["reconciled_after_upgrade"] = bool(rec.get("reconciled_after_upgrade") or upgraded)
+        return "completed_from_receipt"
+    if rec.get("status") in ("running", "reconciliation_hold"):
+        outcome = reconcile_effect_fn(eid) if reconcile_effect_fn is not None else "unknown"
+        if outcome == "delivered":
+            rec["status"] = "completed"
+            rec["reconciled_after_upgrade"] = bool(rec.get("reconciled_after_upgrade") or upgraded)
+            return "completed_from_reconcile"
+        if outcome != "not_delivered":
+            rec["status"] = "reconciliation_hold"
+            return "held_unknown_effect"
+    if _parse_utc(str(rec["due_at"])) <= now_dt:
+        rec["status"] = "queued"
+        rec["runtime_version"] = str(runtime_version)
+        rec["reconciled_after_upgrade"] = bool(rec.get("reconciled_after_upgrade") or upgraded)
+        return "requeued"
+    if upgraded:
+        rec["runtime_version"] = str(runtime_version)
+        rec["reconciled_after_upgrade"] = True
+    return ""
+
+
 def reconcile_overdue_jobs(
     store: FileHouseholdStore,
     *,
     now_utc: str,
     runtime_version: str,
+    reconcile_effect_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Reconcile overdue or interrupted jobs after restart/upgrade without cancelling queued work."""
+    """Reconcile overdue or interrupted jobs without cancelling queued work or blindly retrying unknown effects."""
     now_dt = _parse_utc(now_utc)
     state = store.load_state()
     receipts = store.load_receipts()
     upgraded = str(state.get("runtime_version") or "1") != str(runtime_version)
     completed_from_receipt: list[str] = []
+    held_unknown: list[str] = []
     requeued: list[str] = []
     for oid, rec in state["occurrences"].items():
-        if rec.get("status") == "completed":
-            continue
-        eid = str(rec.get("effect_id") or "")
-        if eid in receipts:
-            rec["status"] = "completed"
-            rec["receipt_at"] = str(receipts[eid]["recorded_at"])
-            rec["reconciled_after_upgrade"] = bool(rec.get("reconciled_after_upgrade") or upgraded)
+        act = _reconcile_one_occurrence(
+            oid, rec, now_dt=now_dt, runtime_version=runtime_version,
+            upgraded=upgraded, receipts=receipts, reconcile_effect_fn=reconcile_effect_fn,
+        )
+        if act in ("completed_from_receipt", "completed_from_reconcile"):
             completed_from_receipt.append(oid)
             state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
-            continue
-        if _parse_utc(str(rec["due_at"])) <= now_dt:
-            rec["status"] = "queued"
-            rec["runtime_version"] = str(runtime_version)
-            rec["reconciled_after_upgrade"] = bool(rec.get("reconciled_after_upgrade") or upgraded)
+        elif act == "held_unknown_effect":
+            held_unknown.append(oid)
+            state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
+        elif act == "requeued":
             requeued.append(oid)
             state["reconciled_count"] = int(state.get("reconciled_count") or 0) + 1
-        elif upgraded:
-            rec["runtime_version"] = str(runtime_version)
-            rec["reconciled_after_upgrade"] = True
     state["runtime_version"] = str(runtime_version)
     state["last_heartbeat_at"] = now_dt.isoformat()
     store.save_state(state)
-    return {"upgraded": upgraded, "completed_from_receipt": completed_from_receipt, "requeued": requeued}
+    return {
+        "upgraded": upgraded,
+        "completed_from_receipt": completed_from_receipt,
+        "held_unknown_effect": held_unknown,
+        "requeued": requeued,
+    }
+
+
+def _check_interrupted_effect(
+    eid: str, rec: dict[str, Any], *,
+    inbox: FileIdempotentInbox | None,
+    reconcile_effect_fn: Callable[[str], str] | None,
+) -> str:
+    if inbox is not None and inbox.has_delivered(eid):
+        return "delivered"
+    if reconcile_effect_fn is not None:
+        return reconcile_effect_fn(eid)
+    return "unknown" if rec.get("status") in ("running", "reconciliation_hold") else "not_delivered"
+
+
+def _finalize_from_receipt(
+    store: FileHouseholdStore, state: dict[str, Any], rec: dict[str, Any],
+    eid: str, occurrence_id: str, ts: str, *, persist: bool,
+) -> dict[str, Any]:
+    receipt = store.persist_receipt(eid, occurrence_id, str(rec["kind"]), recorded_at=ts) if persist else store.load_receipts()[eid]
+    rec["status"] = "completed"
+    rec["receipt_at"] = str(receipt["recorded_at"])
+    state["deduplicated_count"] = int(state.get("deduplicated_count") or 0) + 1
+    state["last_heartbeat_at"] = ts
+    store.save_state(state)
+    return {"ok": True, "deduplicated": True, "effect_id": eid, "occurrence_id": occurrence_id}
 
 
 def execute_occurrence(
     store: FileHouseholdStore,
     occurrence_id: str,
     *,
-    effect_fn: Callable[[dict[str, Any]], Any],
+    effect_fn: Callable[[dict[str, Any]], Any] | None = None,
+    inbox: FileIdempotentInbox | None = None,
+    reconcile_effect_fn: Callable[[str], str] | None = None,
     now_utc: str | None = None,
     simulate_crash_before_receipt: bool = False,
     simulate_crash_after_receipt: bool = False,
 ) -> dict[str, Any]:
-    """Execute one occurrence with durable receipt deduplication and crash-hook testability."""
+    """Execute one occurrence with idempotent inbox/receipt dedup; holds unknown interrupted effects."""
     ts = now_utc or _utc_now_iso()
     state = store.load_state()
     rec = state["occurrences"].get(occurrence_id)
     if rec is None:
         raise KeyError(f"unknown_occurrence:{occurrence_id}")
     eid = str(rec["effect_id"])
-    receipts = store.load_receipts()
-    if eid in receipts:
-        rec["status"] = "completed"
-        rec["receipt_at"] = str(receipts[eid]["recorded_at"])
-        state["deduplicated_count"] = int(state.get("deduplicated_count") or 0) + 1
+    if eid in store.load_receipts():
+        return _finalize_from_receipt(store, state, rec, eid, occurrence_id, ts, persist=False)
+    prior_outcome = _check_interrupted_effect(eid, rec, inbox=inbox, reconcile_effect_fn=reconcile_effect_fn)
+    if prior_outcome == "delivered":
+        return _finalize_from_receipt(store, state, rec, eid, occurrence_id, ts, persist=True)
+    if prior_outcome != "not_delivered":
+        rec["status"] = "reconciliation_hold"
         state["last_heartbeat_at"] = ts
         store.save_state(state)
-        return {"ok": True, "deduplicated": True, "effect_id": eid, "occurrence_id": occurrence_id}
+        return {"ok": False, "reason": "reconciliation_hold", "deduplicated": False, "effect_id": eid, "occurrence_id": occurrence_id}
     rec["status"] = "running"
     rec["attempt_count"] = int(rec.get("attempt_count") or 0) + 1
     state["last_heartbeat_at"] = ts
     store.save_state(state)
-    effect_fn({"occurrence_id": occurrence_id, "kind": rec["kind"], "source_revision": rec["source_revision"], "effect_id": eid})
+    payload = {"occurrence_id": occurrence_id, "kind": rec["kind"], "source_revision": rec["source_revision"], "effect_id": eid}
+    delivered = inbox.deliver(eid, payload) if inbox is not None else True
+    if delivered and effect_fn is not None:
+        effect_fn(payload)
     if simulate_crash_before_receipt:
         raise RuntimeError("simulated_crash_before_receipt")
     receipt = store.persist_receipt(eid, occurrence_id, str(rec["kind"]), recorded_at=ts)
@@ -232,7 +322,7 @@ def execute_occurrence(
     rec["receipt_at"] = str(receipt["recorded_at"])
     state["last_heartbeat_at"] = ts
     store.save_state(state)
-    return {"ok": True, "deduplicated": False, "effect_id": eid, "occurrence_id": occurrence_id}
+    return {"ok": True, "deduplicated": not delivered, "effect_id": eid, "occurrence_id": occurrence_id}
 
 
 def build_redacted_health(store: FileHouseholdStore, *, now_utc: str) -> dict[str, Any]:

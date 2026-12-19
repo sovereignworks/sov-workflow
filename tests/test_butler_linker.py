@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import unittest
 
-from sov_workflow.butler_linker import DeltaEvent, MatterRef, link_delta_events
+from sov_workflow.butler_linker import DeltaEvent, LinkerState, MatterRef, link_delta_events
 
 
 class TestButlerLinker(unittest.TestCase):
@@ -67,6 +67,25 @@ class TestButlerLinker(unittest.TestCase):
         for p in props.values():
             self.assertFalse(p.autonomous_write)
             self.assertFalse(p.guessed_closure)
+
+    def test_unmatched_appointment_cancelled_across_separate_syncs_clears_date(self) -> None:
+        state = LinkerState()
+        sync1 = link_delta_events(
+            [DeltaEvent(evidence_id="ev-u1", event_kind="calendar", source_feed="cal", occurred_at="2026-12-19T17:00:00Z", freshness_at=self.fresh, status="new", appointment_key="appt:new-1", real_date="2026-12-23")],
+            self.matters, now_utc=self.now, state=state,
+        )
+        self.assertEqual((sync1[0].action, sync1[0].real_date), ("new_matter", "2026-12-23"))
+        sync2 = link_delta_events(
+            [DeltaEvent(evidence_id="ev-u2", event_kind="calendar", source_feed="cal", occurred_at="2026-12-19T17:20:00Z", freshness_at=self.fresh, status="cancelled", appointment_key="appt:new-1", real_date=None)],
+            self.matters, now_utc=self.now, state=state,
+        )
+        p2 = sync2[0]
+        self.assertEqual(p2.action, "superseded_cancelled")
+        self.assertEqual(p2.supersedes_evidence_id, "ev-u1")
+        self.assertIsNone(p2.real_date)
+        self.assertFalse(p2.guessed_closure)
+        self.assertFalse(p2.autonomous_write)
+        self.assertIn("appointment_cancelled_supersedes_pending", p2.reasons)
 
 
 if __name__ == "__main__":
