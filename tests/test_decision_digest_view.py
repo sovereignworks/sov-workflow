@@ -56,7 +56,7 @@ class ViewTests(unittest.TestCase):
         before = deepcopy((rows, resolved))
         document = digest_html(rows, resolved, 180)
         self.assertIn(
-            "<pre>Pending 2\nB | production | Lee | 1m | Ready? | Suggested: Wait"
+            "<pre>Not shown: 1 (unrecognized)\nPending 2\nB | production | Lee | 1m | Ready? | Suggested: Wait"
             "\nA | scope | Lee | 2m | Ready? | Suggested: Wait</pre>",
             document,
         )

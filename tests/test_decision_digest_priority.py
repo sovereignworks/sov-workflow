@@ -18,6 +18,16 @@ def _request(request_id, updated, kind="scope"):
 
 
 class PriorityTests(unittest.TestCase):
+    def test_all_kinds_then_updated_then_id(self):
+        kinds = ("production", "access", "delete", "spend", "purchase", "scope", "design", "canon")
+        expected = [
+            _request(kind + suffix, updated, kind)
+            for kind in kinds
+            for suffix, updated in (("b", 0), ("c", 0), ("a", 60))
+        ]
+        result = prioritize(expected[::-1], 60)
+        self.assertEqual([row for row, age in result], expected)
+
     def test_kind_takes_precedence_over_age_and_id(self):
         rows = [
             _request("a", 0),

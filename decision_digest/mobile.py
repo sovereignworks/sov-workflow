@@ -6,14 +6,17 @@ def _plain(value: str) -> str:
     return re.sub(r"\b(?:[a-z][a-z0-9+.-]*://\S+|auto[-_ ]?accept\w*)", "[removed]", text, flags=re.I)
 
 
-def render_text(pairs: list[tuple[dict, int]]) -> str:
+def render_text(pairs: list[tuple[dict, int]], *, rejected_count: int = 0) -> str:
     """Render the longest whole-item prefix under 1024 UTF-8 bytes."""
     total = len(pairs)
+    warning = f"Not shown: {rejected_count} (unrecognized)" if rejected_count > 0 else ""
     if not total:
-        return "No decisions pending"
+        return warning or "No decisions pending"
 
     lines = [f"Pending {total}"]
-    size = len(lines[0])
+    if warning:
+        lines.insert(0, warning)
+    size = len("\n".join(lines).encode("utf-8"))
     for index, (request, age) in enumerate(pairs, start=1):
         request_id, kind, owner, question, default = (
             _plain(request[key]) for key in ("id", "kind", "owner", "question", "default")

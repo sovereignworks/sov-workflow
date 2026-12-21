@@ -33,6 +33,62 @@ class SnapshotTests(unittest.TestCase):
         for token in ("<script", "<form", "<a ", "<link", "<img", "<iframe", "href=", "src=", "url(", "@import"):
             self.assertNotIn(token, document.lower())
 
+    def test_purchase_scope_and_design_are_visible_without_warning(self):
+        snapshot = _snapshot()
+        row = snapshot["rows"][0]
+        snapshot["rows"].extend([row | {"id": "T1", "kind": "design"}, row | {"id": "D9", "kind": "purchase"}])
+        document = render_snapshot(snapshot, 1000)
+        text = document.split("<pre>")[1].split("</pre>")[0]
+        self.assertEqual(text.splitlines(), [
+            "Pending 3",
+            "D9 | purchase | HQ | 0m | Keep both? | Suggested: Keep",
+            "D7 | scope | HQ | 0m | Keep both? | Suggested: Keep",
+            "T1 | design | HQ | 0m | Keep both? | Suggested: Keep",
+        ])
+
+    def test_unknown_only_and_fully_resolved_with_unknowns(self):
+        snapshot = _snapshot()
+        row = snapshot["rows"][0]
+        snapshot["rows"] = [row | {"kind": kind} for kind in ("private", "other")]
+        snapshot["resolved"] = [None, {"id": "D7", "updated": 950}]
+        for extra in ([], [row, row]):
+            document = render_snapshot(snapshot | {"rows": snapshot["rows"] + extra}, 1000)
+            self.assertIn("<pre>Not shown: 2 (unrecognized)</pre>", document)
+            self.assertNotIn("No decisions pending", document)
+            self.assertNotIn("private", document)
+
+    def test_mixed_rows_disclose_only_count_and_escaped_pending_text(self):
+        snapshot = _snapshot()
+        row = snapshot["rows"][0]
+        question = "</pre><script>valid()</script><form>"
+        rejected = row | {"id": "hidden", "question": "<script>secret()</script>"}
+        snapshot["rows"] = [
+            row | {"question": question}, None, rejected | {"kind": "unknown"},
+            rejected | {"owner": " "}, rejected | {"source": "mail"}, rejected | {"state": "closed"},
+        ]
+        document = render_snapshot(snapshot, 1000)
+        self.assert_read_only(document)
+        self.assertIn(
+            "<pre>Not shown: 5 (unrecognized)\nPending 1\n"
+            f"D7 | scope | HQ | 0m | {html.escape(question)} | Suggested: Keep</pre>", document,
+        )
+        self.assertNotIn("hidden", document)
+        self.assertNotIn("secret", document)
+
+    def test_warning_and_footer_share_utf8_budget(self):
+        snapshot = _snapshot()
+        row = snapshot["rows"][0]
+        prefix = "Not shown: 1 (unrecognized)\nPending 3\nA | scope | HQ | 0m | Keep both? | Suggested: Keep"
+        template = prefix + "\nB | scope | HQ | 0m | {} | Suggested: Keep\n+1 more"
+        question = "界" * 280
+        question += "x" * (1023 - len(template.format(question).encode()))
+        for value, expected in ((question, template.format(question)), (question + "x", prefix + "\n+2 more")):
+            snapshot["rows"] = [None, row | {"id": "A"}, row | {"id": "B", "question": value}, row]
+            document = render_snapshot(snapshot, 1000)
+            text = html.unescape(document.split("<pre>")[1].split("</pre>")[0])
+            self.assertLess(len(text.encode()), 1024)
+            self.assertEqual(text, expected)
+
     def test_oracle_and_freshness_boundaries(self):
         for age in (-1, 0, 900, 901):
             with self.subTest(age=age):
