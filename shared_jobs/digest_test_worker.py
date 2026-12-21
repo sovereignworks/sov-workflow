@@ -34,6 +34,11 @@ class TransientJobError(Exception):
     """The test process could not start or finish in time."""
 
 
+def _validate_revision(revision: str) -> None:
+    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("invalid_revision")
+
+
 def validate_job_spec(payload: object) -> dict[str, str]:
     if not isinstance(payload, dict) or payload.keys() != {"project", "revision", "suite_id"}:
         raise ValueError("invalid_job_spec")
@@ -41,8 +46,7 @@ def validate_job_spec(payload: object) -> dict[str, str]:
         raise ValueError("invalid_job_spec")
     if payload["project"] not in ALLOWED_PROJECTS or payload["suite_id"] not in ALLOWED_SUITES:
         raise ValueError("unsupported_job")
-    if not re.fullmatch("[0-9a-f]{40}", payload["revision"]):
-        raise ValueError("invalid_revision")
+    _validate_revision(payload["revision"])
     return dict(payload)
 
 
@@ -66,19 +70,64 @@ def build_isolated_env(base_env: Mapping[str, str] | None = None) -> dict[str, s
     return env
 
 
-def _checkout_dir(path: str | Path) -> Path:
-    directory = Path(path).resolve()
+def _git(directory: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", *args], cwd=directory, env=build_isolated_env(),
+            stdin=subprocess.DEVNULL, capture_output=True, check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("invalid_git_checkout") from exc
+    return os.fsdecode(result.stdout).removesuffix("\n")
+
+
+def verify_checkout_revision(checkout_dir: str | Path, pinned_revision: str) -> Path:
+    """Require a clean working tree rooted at the operator's checkout."""
+    _validate_revision(pinned_revision)
+    directory = Path(checkout_dir).resolve()
     if not directory.is_dir():
         raise ValueError("invalid_checkout_dir")
+    if _git(directory, "rev-parse", "--is-inside-work-tree") != "true":
+        raise ValueError("invalid_git_checkout")
+    if Path(_git(directory, "rev-parse", "--show-toplevel")).resolve() != directory:
+        raise ValueError("invalid_checkout_dir")
+    if _git(directory, "rev-parse", "--verify", "HEAD^{commit}") != pinned_revision:
+        raise ValueError("revision_mismatch")
+    if _git(directory, "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("dirty_checkout")
     return directory
 
 
+def materialize_verified_checkout(source_repo: str | Path, revision: str, dest_dir: str | Path) -> Path:
+    """Clone a local commit into a new or empty directory and verify its tree."""
+    _validate_revision(revision)
+    source = Path(source_repo).resolve()
+    dest = Path(dest_dir).resolve()
+    if _git(source, "rev-parse", "--verify", f"{revision}^{{commit}}") != revision:
+        raise ValueError("revision_mismatch")
+    source_tree = _git(source, "rev-parse", f"{revision}^{{tree}}")
+    # Git refuses to clone into an existing nonempty directory.
+    _git(source, "clone", "--local", "--no-hardlinks", "--no-checkout", "--", str(source), str(dest))
+    _git(dest, "checkout", "--detach", revision)
+    checkout = verify_checkout_revision(dest, revision)
+    if _git(checkout, "rev-parse", f"{revision}^{{tree}}") != source_tree:
+        raise ValueError("tree_mismatch")
+    return checkout
+
+
+def _pinned_job(spec: object, pinned_revision: str) -> dict[str, str]:
+    job = validate_job_spec(spec)
+    if job["revision"] != pinned_revision:
+        raise ValueError("revision_mismatch")
+    return job
+
+
 def run_digest_suite_isolated(
-    spec: object, *, checkout_dir: str | Path, worker_id: str, attempt: int = 1,
+    spec: object, *, checkout_dir: str | Path, pinned_revision: str, worker_id: str, attempt: int = 1,
     python_executable: str | Path | None = None, timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    job = validate_job_spec(spec)
-    directory = _checkout_dir(checkout_dir)
+    job = _pinned_job(spec, pinned_revision)
+    directory = verify_checkout_revision(checkout_dir, pinned_revision)
     started = datetime.now(UTC).isoformat()
     try:
         result = subprocess.run(
@@ -134,18 +183,21 @@ def lookup_result(job_key: str) -> dict[str, Any] | None:
 
 def create_worker_runtime(
     *, dsn_file: str | Path | None = None, dsn: str | None = None, schema: str = "job1_worker",
-    executor_id: str = "worker-1", operator_checkout_dir: str | Path,
+    executor_id: str = "worker-1", operator_checkout_dir: str | Path, operator_pinned_revision: str,
 ) -> DigestWorker:
     from dbos import DBOS
 
     from sov_workflow.runtime import enqueue_partitioned, launch_service_dbos, make_queue
 
-    checkout = _checkout_dir(operator_checkout_dir)
+    checkout = verify_checkout_revision(operator_checkout_dir, operator_pinned_revision)
 
     @DBOS.step(name="job1_digest_suite")
     def execute(job: dict[str, str]) -> dict[str, Any]:
         return run_with_bounded_retries(
-            lambda attempt: run_digest_suite_isolated(job, checkout_dir=checkout, worker_id=executor_id, attempt=attempt),
+            lambda attempt: run_digest_suite_isolated(
+                job, checkout_dir=checkout, pinned_revision=operator_pinned_revision,
+                worker_id=executor_id, attempt=attempt,
+            ),
             max_attempts=3,
         )
 
@@ -163,7 +215,7 @@ def create_worker_runtime(
         raise
 
     def submit(payload: object) -> WorkflowHandle[dict[str, Any]]:
-        job = validate_job_spec(payload)
+        job = _pinned_job(payload, operator_pinned_revision)
         key = _digest(job)
         existing = DBOS.get_workflow_status(key)
         if existing is not None:
