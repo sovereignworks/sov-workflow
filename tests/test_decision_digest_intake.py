@@ -1,7 +1,7 @@
 import unittest
 from copy import deepcopy
 
-from decision_digest import select_requests
+from decision_digest import intake, select_requests
 
 
 def _row(**changes):
@@ -19,6 +19,14 @@ def _row(**changes):
 
 
 class SelectRequestsTests(unittest.TestCase):
+    def test_partition_counts_only_invalid_rows_and_preserves_duplicates(self):
+        valid = [_row(kind=kind) for kind in ("delete", "purchase", "design", "canon", "canon")]
+        rejected = [None, {}, _row(kind="unknown"), _row(source="mail"), _row(state="closed"),
+                    _row(updated=True), _row(updated=-1), _row(owner=" ")]
+        rows = [*valid, *rejected]
+        self.assertEqual(intake.partition_requests(rows), (valid, len(rejected)))
+        self.assertEqual(select_requests(rows), valid)
+
     def test_preserves_order_and_duplicates_regardless_of_urgency(self):
         expected = [
             _row(id="z", updated=20),

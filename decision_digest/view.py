@@ -1,6 +1,6 @@
 import html
 
-from .intake import select_requests
+from .intake import partition_requests
 from .mobile import render_text
 from .priority import prioritize
 from .reconcile import reconcile
@@ -8,8 +8,9 @@ from .reconcile import reconcile
 
 def digest_html(rows: list[object], resolved: list[object], now: int) -> str:
     """Return a self-contained, read-only HTML digest of pending requests."""
-    pending = reconcile(select_requests(rows), resolved)
-    text = render_text(prioritize(pending, now))
+    selected, rejected_count = partition_requests(rows)
+    pending = reconcile(selected, resolved)
+    text = render_text(prioritize(pending, now), rejected_count=rejected_count)
     return (
         '<!DOCTYPE html>\n<html lang="en"><head>\n'
         '<meta charset="UTF-8">\n'

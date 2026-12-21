@@ -13,6 +13,13 @@ class MobileTests(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(render_text([]), "No decisions pending")
 
+    def test_warning_with_no_pending_or_no_room_for_first_item(self):
+        warning = "Not shown: 12 (unrecognized)"
+        self.assertEqual(render_text([], rejected_count=12), warning)
+        pairs = [_pair("界" * 315), _pair("Short?")]
+        self.assertIn("A | scope", render_text(pairs))
+        self.assertEqual(render_text(pairs, rejected_count=12), warning + "\nPending 2\n+2 more")
+
     def test_normalizes_values_preserves_order_and_leaves_inputs_unchanged(self):
         pairs = [
             _pair(

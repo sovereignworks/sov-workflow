@@ -1,10 +1,13 @@
+KIND_ORDER = ("production", "access", "delete", "spend", "purchase", "scope", "design", "canon")
+
+
 def _project_request(row: dict) -> dict | None:
     source = row.get("source")
     state = row.get("state")
     kind = row.get("kind")
     if source not in ("inbox", "board") or state != "waiting-mark":
         return None
-    if kind not in ("scope", "access", "spend", "production"):
+    if kind not in KIND_ORDER:
         return None
 
     updated = row.get("updated")
@@ -21,13 +24,20 @@ def _project_request(row: dict) -> dict | None:
     return request
 
 
+def partition_requests(rows: list[object]) -> tuple[list[dict], int]:
+    """Project eligible rows and count rejections before reconciliation."""
+    selected = []
+    rejected = 0
+    for row in rows:
+        request = _project_request(row) if isinstance(row, dict) else None
+        if request is None:
+            rejected += 1
+        else:
+            selected.append(request)
+    return selected, rejected
+
+
 def select_requests(rows: list[object]) -> list[dict]:
     """Return eligible requests in input order with only the public digest fields."""
-    selected = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        request = _project_request(row)
-        if request is not None:
-            selected.append(request)
+    selected, _ = partition_requests(rows)
     return selected
