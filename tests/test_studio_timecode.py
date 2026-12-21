@@ -44,6 +44,15 @@ class LocateTests(unittest.TestCase):
         self.assertEqual(locate(SAMPLE, 0, 24, [1.5, 2], -0.5)[1], (0.5, 4))
         self.assertEqual(locate(SAMPLE, 0, 24, [1.5, 2], 0)[1], (1.5, 2))
 
+    def test_boundary_rounding(self):
+        source = "tick,x,north\n" + "".join(f"{i},0,0\n" for i in range(31))
+        for fps, index in ((24, 5), (25, 29)):
+            with self.subTest(fps=fps):
+                time = index / fps
+                prior = math.nextafter(time, 0)
+                self.assertEqual(locate(source, prior, fps, (0, 0), 1)[2], f"#tick={index - 1}")
+                self.assertEqual(locate(source, time, fps, (0, 0), 1)[2], f"#tick={index}")
+
     def test_invalid_arguments(self):
         invalid = {
             "seconds": (*INVALID_NUMBERS, -0.01, math.nextafter(3 / 24, math.inf), 1),

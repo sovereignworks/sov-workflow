@@ -65,5 +65,11 @@ def locate(csv_text, seconds, fps, origin, scale):
     tick = len(frames) - 1 if seconds == end else math.floor(seconds * fps)
     # A time just below the end can round up during multiplication.
     tick = min(tick, len(frames) - 1)
+    # A frame timestamp generated as index / fps must seek back to index.
+    # Compare adjacent boundaries directly, preserving times just before a cut.
+    if tick + 1 < len(frames) and seconds >= (tick + 1) / fps:
+        tick += 1
+    elif tick > 0 and seconds < tick / fps:
+        tick -= 1
     row, x, north = frames[tick]
     return row, (origin[0] + scale * x, origin[1] - scale * north), f"#tick={tick}"
