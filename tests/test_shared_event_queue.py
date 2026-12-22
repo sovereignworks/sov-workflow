@@ -6,10 +6,12 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -460,6 +462,28 @@ class SharedEventQueuePG17ProofTests(unittest.TestCase):
         assert res is not None
         self.assertEqual(res.outcome, "succeeded")
         self.assertEqual(res.result_ref, "artifact://gpu/out.mp4")
+
+    def test_clean_wheel_includes_shared_jobs_and_imports_isolated(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        build_py = sys.executable
+        if subprocess.run([build_py, "-c", "import setuptools.build_meta, wheel"], capture_output=True).returncode != 0:
+            build_py = "/usr/bin/python3"
+        with tempfile.TemporaryDirectory(prefix="wf-whl-build-") as td:
+            src, out, ext = Path(td) / "src", Path(td) / "out", Path(td) / "ext"
+            out.mkdir()
+            ext.mkdir()
+            shutil.copytree(repo_root, src, ignore=shutil.ignore_patterns(".git", "build", "*.egg-info", "__pycache__"))
+            built = subprocess.run([build_py, "-c", "import setuptools.build_meta as bm, sys\nprint(bm.build_wheel(sys.argv[1]))", str(out)], cwd=src, check=True, capture_output=True, text=True)
+            whl_path = out / built.stdout.strip().splitlines()[-1]
+            with zipfile.ZipFile(whl_path) as zf:
+                names = set(zf.namelist())
+                for req in ("shared_jobs/__init__.py", "shared_jobs/event_queue.py", "shared_jobs/event_queue_schema.py", "shared_jobs/event_queue_waiter.py", "shared_jobs/digest_test_worker.py", "sov_workflow/runtime.py"):
+                    self.assertIn(req, names)
+                zf.extractall(ext)
+            sp = [p for p in sys.path if "site-packages" in p or "dist-packages" in p]
+            probe = "import pathlib, sys\nsys.path[:0] = sys.argv[2:]\nimport shared_jobs\nfrom shared_jobs import SharedEventQueue\nassert SharedEventQueue.__module__ == 'shared_jobs.event_queue'\nassert pathlib.Path(shared_jobs.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve())"
+            res = subprocess.run([sys.executable, "-I", "-c", probe, str(ext), str(ext), *sp], cwd=ext, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":
