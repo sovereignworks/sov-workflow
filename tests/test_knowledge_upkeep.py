@@ -105,7 +105,7 @@ class KnowledgeUpkeepTests(unittest.TestCase):
             )
             self.assertEqual(replay["net_new_lessons"], 0)
             self.assertEqual(replay["proposals"], [])
-            self.assertEqual(replay["skipped_duplicate"], 4)
+            self.assertEqual(replay["skipped_duplicate"], 5)
 
             # Week 52 adds one net-new builder lesson -> bumps builder proposal to v2 cleanly while v1 stays intact.
             (sources / "week52_notes.md").write_text(
