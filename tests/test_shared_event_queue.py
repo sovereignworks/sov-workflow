@@ -549,6 +549,72 @@ class SharedEventQueuePG17ProofTests(unittest.TestCase):
         self.assertEqual(lease2.attempt, 2)
         self.assertLess(elapsed, 0.8)
 
+    def test_claim_wakes_promptly_after_locked_overdue_claim_rollback(self) -> None:
+        queue = self._new_queue()
+        job = self._submit(queue, "shot-overdue-rb", max_attempts=2)
+        lease1 = queue.claim_job("gpu:bombadil-4090", "worker-1", lease_s=0.15, wait_s=1.0)
+        assert lease1 is not None
+        assert self.dsn is not None
+        locked = threading.Event()
+        rechecked = threading.Event()
+
+        def hold_overdue_row() -> None:
+            with psycopg.connect(self.dsn, autocommit=False) as conn:
+                conn.execute(f"SELECT 1 FROM {queue.schema}.job_events WHERE job_id = %s FOR UPDATE", (job.job_id,))
+                locked.set()
+                time.sleep(0.25)
+                rechecked.wait(timeout=2.0)
+                conn.rollback()
+
+        def hook(ev: str, meta: dict[str, object]) -> None:
+            if ev == "recheck_durable" and not meta.get("found"):
+                rechecked.set()
+
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lf = pool.submit(hold_overdue_row)
+            self.assertTrue(locked.wait(timeout=2.0))
+            time.sleep(0.22)
+            cf = pool.submit(queue.claim_job, "gpu:bombadil-4090", "worker-after-overdue", lease_s=5.0, wait_s=2.0, lifecycle_hook=hook)
+            self.assertTrue(rechecked.wait(timeout=2.0))
+            lf.result(timeout=2.0)
+            lease2 = cf.result(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        self.assertIsNotNone(lease2)
+        assert lease2 is not None
+        self.assertEqual(lease2.attempt, 2)
+        self.assertLess(elapsed, 0.9)
+
+    def test_single_snapshot_deadline_handles_concurrent_short_lease_commit(self) -> None:
+        from shared_jobs.event_queue_waiter import open_worker_conn
+        queue = self._new_queue()
+        # Empty queue still blocks indefinitely (deadline is None).
+        with open_worker_conn(queue._dsn) as empty_conn, empty_conn.transaction():
+            claimed_empty, empty_deadline = queue._try_claim_once(empty_conn, "gpu:bombadil-4090", "w0", 5.0)
+            self.assertIsNone(claimed_empty)
+            self.assertIsNone(empty_deadline)
+        job = self._submit(queue, "shot-snap-race", max_attempts=2)
+        assert self.dsn is not None
+        # Verify single-snapshot _try_claim_once always returns a bounded deadline across queued->claimed commit.
+        with psycopg.connect(self.dsn, autocommit=False) as tx_claim, open_worker_conn(queue._dsn) as tx_read:
+            tx_claim.execute(
+                f"UPDATE {queue.schema}.job_events SET status='claimed', attempt=1, worker_id='w1', "
+                "claim_token='tok1', claimed_at=clock_timestamp(), "
+                "lease_expires_at=clock_timestamp() + interval '0.15 seconds' WHERE job_id=%s",
+                (job.job_id,),
+            )
+            with tx_read.transaction():
+                _, pre_deadline = queue._try_claim_once(tx_read, "gpu:bombadil-4090", "w2", 5.0)
+            self.assertIsNotNone(pre_deadline)
+            assert pre_deadline is not None
+            self.assertLessEqual(pre_deadline, 0.1)
+            tx_claim.commit()
+            with tx_read.transaction():
+                _, post_deadline = queue._try_claim_once(tx_read, "gpu:bombadil-4090", "w2", 5.0)
+            self.assertIsNotNone(post_deadline)
+            assert post_deadline is not None
+            self.assertLessEqual(post_deadline, 0.25)
+
     def test_terminal_status_rejects_null_outcome_and_inf_seconds(self) -> None:
         from shared_jobs.event_queue_schema import validate_positive_seconds
         with self.assertRaises(ValueError):

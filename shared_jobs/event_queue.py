@@ -214,28 +214,26 @@ class SharedEventQueue:
             return row_to_claim(claimed), None
         row = conn.execute(
             sql.SQL(
-                "SELECT MIN(delta_s) AS next_s FROM ("
-                "SELECT EXTRACT(EPOCH FROM (available_at - clock_timestamp())) AS delta_s "
-                "FROM {tbl} WHERE resource_class = %s AND status = 'queued' AND available_at > clock_timestamp() "
-                "UNION ALL "
-                "SELECT EXTRACT(EPOCH FROM (lease_expires_at - clock_timestamp())) AS delta_s "
-                "FROM {tbl} WHERE resource_class = %s AND status = 'claimed' AND lease_expires_at > clock_timestamp()"
-                ") d"
-            ).format(tbl=self._table),
-            (resource_class, resource_class),
-        ).fetchone()
-        locked = conn.execute(
-            sql.SQL(
-                "SELECT EXISTS ("
-                "SELECT 1 FROM {tbl} WHERE resource_class = %s AND status = 'queued' "
-                "AND available_at <= clock_timestamp()"
-                ") AS has_locked"
+                "WITH snap AS (SELECT clock_timestamp() AS now_ts) "
+                "SELECT "
+                "MIN(CASE "
+                "WHEN status = 'queued' AND available_at > snap.now_ts "
+                "THEN EXTRACT(EPOCH FROM (available_at - snap.now_ts)) "
+                "WHEN status = 'claimed' AND lease_expires_at > snap.now_ts "
+                "THEN EXTRACT(EPOCH FROM (lease_expires_at - snap.now_ts)) "
+                "END) AS next_s, "
+                "COALESCE(BOOL_OR("
+                "(status = 'queued' AND available_at <= snap.now_ts) "
+                "OR (status = 'claimed' AND lease_expires_at <= snap.now_ts)"
+                "), FALSE) AS has_due_or_overdue "
+                "FROM {tbl}, snap "
+                "WHERE resource_class = %s AND status IN ('queued', 'claimed')"
             ).format(tbl=self._table),
             (resource_class,),
         ).fetchone()
         raw = row["next_s"] if row is not None else None
         deadline = (max(0.0, float(raw)) + _DEADLINE_PAD_S) if raw is not None else None
-        if locked is not None and bool(locked["has_locked"]):
+        if row is not None and bool(row["has_due_or_overdue"]):
             deadline = _LOCKED_ROW_RETRY_S if deadline is None else min(deadline, _LOCKED_ROW_RETRY_S)
         return None, deadline
 
