@@ -54,6 +54,7 @@ _QA_CTX_DEFAULTS: dict[str, Any] = {
     "token_loader": None, "gh_client_factory": None, "program_code": "",
     "execution_mode": "autonomous_sprint", "stop_before_merge": False,
     "enable_phase3_recovery": False, "review_profile": "standard",
+    "author_call_timeout_s": None,
 }
 
 
@@ -164,6 +165,8 @@ def step_author_story(
         return {"ok": False, "reason": "author_fn_missing_phase3_kwargs"}
     if ctx.execution_mode != "autonomous_sprint" or decision_brief:
         extra.update({"execution_mode": ctx.execution_mode, "decision_brief": decision_brief})
+    if ctx.author_call_timeout_s is not None and _supports_kw(ctx.author_fn, "call_timeout_s"):
+        extra["call_timeout_s"] = int(ctx.author_call_timeout_s)
     return dict(
         ctx.author_fn(
             story, repo_slug=ctx.repo_slug, mirror_dir=ctx.mirror_dir, push_url=ctx.push_url,
@@ -807,8 +810,9 @@ def main(argv: list[str] | None = None) -> int:
 
         sprint, sprint_reason = _select_bound_sprint(ctx.agile.rpc("list_sprints", program_code=args.program) or [], bound_sprint_id=bound_sprint_id, select_fn=ctx.select_sprint_fn)
         if sprint is None:
-            is_idle = sprint_reason == "no_active_approved_sprint"
-            print(json.dumps({"ok": is_idle, "idle": is_idle, "reason": sprint_reason}))
+            is_paused = sprint_reason.startswith("bound_sprint_paused:")
+            is_idle = sprint_reason == "no_active_approved_sprint" or is_paused
+            print(json.dumps({"ok": is_idle, "idle": is_idle, "paused": is_paused, "reason": sprint_reason}))
             return 0 if is_idle else 1
         sprint_id = str(sprint["id"])
         wf_id = f"qa_{args.program.lower()}_{sprint_id[:12]}_{int(time.time())}"
