@@ -466,6 +466,64 @@ class SharedEventQueuePG17ProofTests(unittest.TestCase):
         self.assertEqual(res.outcome, "succeeded")
         self.assertEqual(res.result_ref, "artifact://gpu/out.mp4")
 
+    def test_heartbeat_and_complete_fenced_after_lock_wait_past_expiry(self) -> None:
+        for op in ("heartbeat", "complete"):
+            with self.subTest(op=op):
+                queue = self._new_queue()
+                job = self._submit(queue, f"shot-{op}-lock-exp", max_attempts=1)
+                lease = queue.claim_job("gpu:bombadil-4090", "worker-1", lease_s=0.35, wait_s=1.0)
+                assert lease is not None
+                assert self.dsn is not None
+                # Stale token is always refused while locked/unexpired.
+                with self.assertRaises(LeaseFenceError):
+                    if op == "heartbeat":
+                        queue.heartbeat_job(job.job_id, "stale-token", lease_s=10.0)
+                    else:
+                        queue.complete_job(job.job_id, "stale-token", outcome="succeeded", result_ref="bad://1", result_sha256=_RES_SHA)
+
+                locked = threading.Event()
+                release_lock = threading.Event()
+
+                def hold_lock(
+                    schema: str = queue.schema,
+                    jid: str = job.job_id,
+                    ev_locked: threading.Event = locked,
+                    ev_release: threading.Event = release_lock,
+                ) -> None:
+                    with psycopg.connect(self.dsn, autocommit=False) as conn:
+                        conn.execute(f"SELECT 1 FROM {schema}.job_events WHERE job_id = %s FOR UPDATE", (jid,))
+                        ev_locked.set()
+                        ev_release.wait(timeout=2.0)
+                        conn.rollback()
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    lf = pool.submit(hold_lock)
+                    self.assertTrue(locked.wait(timeout=2.0))
+                    if op == "heartbeat":
+                        mf = pool.submit(queue.heartbeat_job, job.job_id, lease.claim_token, lease_s=10.0)
+                    else:
+                        mf = pool.submit(queue.complete_job, job.job_id, lease.claim_token, outcome="succeeded", result_ref="late://1", result_sha256=_RES_SHA)
+                    time.sleep(0.55)
+                    release_lock.set()
+                    lf.result(timeout=2.0)
+                    with self.assertRaises(LeaseFenceError):
+                        mf.result(timeout=2.0)
+                stored = queue.get_job(job.job_id)
+                assert stored is not None
+                self.assertEqual(stored.status, "claimed")
+                self.assertIsNone(stored.outcome)
+                self.assertEqual(stored.lease_expires_at, lease.lease_expires_at)
+
+        # Current unexpired owner can still heartbeat and complete cleanly.
+        queue = self._new_queue()
+        job_ok = self._submit(queue, "shot-hb-comp-ok", max_attempts=1)
+        lease_ok = queue.claim_job("gpu:bombadil-4090", "worker-ok", lease_s=5.0, wait_s=1.0)
+        assert lease_ok is not None
+        hb_ok = queue.heartbeat_job(job_ok.job_id, lease_ok.claim_token, lease_s=10.0)
+        self.assertGreater(hb_ok.lease_expires_at, lease_ok.lease_expires_at)
+        res_ok = queue.complete_job(job_ok.job_id, lease_ok.claim_token, outcome="succeeded", result_ref="ok://1", result_sha256=_RES_SHA)
+        self.assertEqual(res_ok.outcome, "succeeded")
+
     def test_release_fenced_after_lock_wait_past_expiry(self) -> None:
         queue = self._new_queue()
         job = self._submit(queue, "shot-rel-fence", max_attempts=1)

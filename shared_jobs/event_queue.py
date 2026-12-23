@@ -300,24 +300,26 @@ class SharedEventQueue:
         if not isinstance(claim_token, str) or not claim_token.strip():
             raise LeaseFenceError("invalid_claim_token")
         with open_worker_conn(self._dsn) as conn, conn.transaction():
+            # Lock the row first so Statement 2 evaluates clock_timestamp() after any lock wait/rollback.
+            locked = conn.execute(
+                sql.SQL("SELECT resource_class, lease_expires_at AS prev_expires_at FROM {tbl} WHERE job_id = %s FOR UPDATE").format(tbl=self._table),
+                (job_id,),
+            ).fetchone()
+            if locked is None:
+                raise JobNotFoundError(job_id)
             row = conn.execute(
                 sql.SQL(
-                    "WITH old AS ("
-                    "SELECT job_id, resource_class, lease_expires_at AS prev_expires_at "
-                    "FROM {tbl} WHERE job_id = %s AND status = 'claimed' AND claim_token = %s "
-                    "AND lease_expires_at > clock_timestamp() FOR UPDATE"
-                    ") "
-                    "UPDATE {tbl} t SET lease_expires_at = clock_timestamp() + make_interval(secs => %s), "
-                    "updated_at = clock_timestamp() FROM old "
-                    "WHERE t.job_id = old.job_id AND t.status = 'claimed' AND t.claim_token = %s "
-                    "AND t.lease_expires_at > clock_timestamp() "
-                    "RETURNING t.job_id, t.attempt, t.worker_id, t.claim_token, t.resource_class, "
-                    "t.lease_expires_at, t.updated_at, (t.lease_expires_at < old.prev_expires_at) AS shortened"
+                    "UPDATE {tbl} SET lease_expires_at = clock_timestamp() + make_interval(secs => %s), "
+                    "updated_at = clock_timestamp() "
+                    "WHERE job_id = %s AND status = 'claimed' AND claim_token = %s "
+                    "AND lease_expires_at > clock_timestamp() "
+                    "RETURNING job_id, attempt, worker_id, claim_token, resource_class, lease_expires_at, updated_at"
                 ).format(tbl=self._table),
-                (job_id, claim_token, lease_val, claim_token),
+                (lease_val, job_id, claim_token),
             ).fetchone()
             if row is not None:
-                if bool(row["shortened"]):
+                prev_exp = locked["prev_expires_at"]
+                if prev_exp is not None and row["lease_expires_at"] < prev_exp:
                     self._notify(conn, self.jobs_channel, {"job_id": job_id, "resource_class": row["resource_class"], "event": "lease_shortened"})
                     self._notify(conn, self.results_channel, {"job_id": job_id, "event": "lease_shortened"})
                 return LeaseHeartbeat(
@@ -400,6 +402,13 @@ class SharedEventQueue:
             raise LeaseFenceError("invalid_claim_token")
         clean_sha = validate_sha256("result_sha256", result_sha256) if result_sha256 is not None else None
         with open_worker_conn(self._dsn) as conn, conn.transaction():
+            # Lock the row first so Statement 2 evaluates clock_timestamp() after any lock wait/rollback.
+            locked = conn.execute(
+                sql.SQL("SELECT status FROM {tbl} WHERE job_id = %s FOR UPDATE").format(tbl=self._table),
+                (job_id,),
+            ).fetchone()
+            if locked is None:
+                raise JobNotFoundError(job_id)
             row = conn.execute(
                 sql.SQL(
                     "UPDATE {tbl} SET status = %s, outcome = %s, result_ref = %s, "
