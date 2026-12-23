@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -150,7 +151,7 @@ def validate_positive_seconds(name: str, value: object, *, allow_zero: bool = Fa
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"invalid_{name}")
     val = float(value)
-    if val < 0.0 or (not allow_zero and val <= 0.0) or val != val:
+    if not math.isfinite(val) or val < 0.0 or (not allow_zero and val <= 0.0):
         raise ValueError(f"invalid_{name}")
     return val
 
@@ -237,7 +238,7 @@ def ensure_event_queue_schema(conn: Any, schema: str = DEFAULT_SCHEMA) -> str:
                 completed_at TIMESTAMPTZ,
                 CHECK (
                     (status IN ('queued', 'claimed') AND outcome IS NULL AND completed_at IS NULL)
-                    OR (status IN ('succeeded', 'failed', 'timed_out', 'cancelled') AND outcome = status AND completed_at IS NOT NULL)
+                    OR (status IN ('succeeded', 'failed', 'timed_out', 'cancelled') AND outcome IS NOT NULL AND outcome = status AND completed_at IS NOT NULL)
                 ),
                 CHECK (
                     (status = 'claimed' AND worker_id IS NOT NULL AND claim_token IS NOT NULL AND lease_expires_at IS NOT NULL)

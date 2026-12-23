@@ -420,27 +420,30 @@ class SharedEventQueuePG17ProofTests(unittest.TestCase):
         with self.assertRaises(ConflictingJobInputError):
             self._submit(queue, "shot-dup-1", payload_sha256=_SHA_B, max_attempts=2)
 
-        # Duplicate manual NOTIFY hints never cause double claims.
+        # Duplicate NOTIFY hints delivered to an active listener never cause double claims.
         assert self.dsn is not None
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
-            for _ in range(3):
-                conn.execute("SELECT pg_notify(%s, %s)", (queue.jobs_channel, '{"resource_class":"gpu:bombadil-4090"}'))
-
-        # First consumer pattern: local admission guard (game/stream active) defers claim without losing job.
-        game_active = True
-        if not game_active:
-            self.fail("admission guard must skip claim while game is active")
         # Different resource_class cannot steal the queued GPU job.
         self.assertIsNone(queue.claim_job("cpu:other", "cpu-worker", lease_s=30.0, wait_s=0.1))
         queued = queue.get_job(first.job_id)
         assert queued is not None
         self.assertEqual(queued.status, "queued")
 
-        game_active = False
-        lease = None if game_active else queue.claim_job("gpu:bombadil-4090", "hq-gpu-runner", lease_s=30.0, wait_s=2.0)
-        self.assertIsNotNone(lease)
-        assert lease is not None
-        self.assertIsNone(queue.claim_job("gpu:bombadil-4090", "hq-gpu-runner-2", lease_s=30.0, wait_s=0.2))
+        entered_wait = threading.Event()
+
+        def on_life(ev: str, meta: dict[str, object]) -> None:
+            if ev == "recheck_durable" and not meta.get("found"):
+                entered_wait.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(queue.claim_job, "gpu:bombadil-4090", "hq-gpu-runner", lease_s=30.0, wait_s=2.0)
+            f2 = pool.submit(queue.claim_job, "gpu:bombadil-4090", "hq-gpu-runner-2", lease_s=30.0, wait_s=0.4, lifecycle_hook=on_life)
+            if entered_wait.wait(timeout=1.0):
+                with psycopg.connect(self.dsn, autocommit=True) as conn:
+                    for _ in range(3):
+                        conn.execute("SELECT pg_notify(%s, %s)", (queue.jobs_channel, '{"resource_class":"gpu:bombadil-4090"}'))
+            claimed = [r for r in (f1.result(timeout=3.0), f2.result(timeout=3.0)) if r is not None]
+        self.assertEqual(len(claimed), 1)
+        lease = claimed[0]
 
         # Clean shutdown via stop_event interrupts a long block promptly without failing jobs.
         stop = threading.Event()
@@ -462,6 +465,99 @@ class SharedEventQueuePG17ProofTests(unittest.TestCase):
         assert res is not None
         self.assertEqual(res.outcome, "succeeded")
         self.assertEqual(res.result_ref, "artifact://gpu/out.mp4")
+
+    def test_release_fenced_after_lock_wait_past_expiry(self) -> None:
+        queue = self._new_queue()
+        job = self._submit(queue, "shot-rel-fence", max_attempts=1)
+        lease = queue.claim_job("gpu:bombadil-4090", "worker-1", lease_s=0.25, wait_s=1.0)
+        assert lease is not None
+        assert self.dsn is not None
+        locked = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_lock() -> None:
+            with psycopg.connect(self.dsn, autocommit=False) as conn:
+                conn.execute(f"SELECT 1 FROM {queue.schema}.job_events WHERE job_id = %s FOR UPDATE", (job.job_id,))
+                locked.set()
+                release_lock.wait(timeout=2.0)
+                conn.rollback()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lf = pool.submit(hold_lock)
+            self.assertTrue(locked.wait(timeout=2.0))
+            rf = pool.submit(queue.release_job, job.job_id, lease.claim_token, error_detail="late")
+            time.sleep(0.45)
+            release_lock.set()
+            lf.result(timeout=2.0)
+            with self.assertRaises(LeaseFenceError):
+                rf.result(timeout=2.0)
+        stored = queue.get_job(job.job_id)
+        assert stored is not None
+        self.assertEqual(stored.status, "claimed")
+        self.assertIsNone(stored.outcome)
+
+    def test_claim_wakes_promptly_after_locked_queued_row_rollback(self) -> None:
+        queue = self._new_queue()
+        job = self._submit(queue, "shot-locked-rb", max_attempts=2)
+        assert self.dsn is not None
+        locked = threading.Event()
+        rechecked = threading.Event()
+
+        def hold_queued_row() -> None:
+            with psycopg.connect(self.dsn, autocommit=False) as conn:
+                conn.execute(f"SELECT 1 FROM {queue.schema}.job_events WHERE job_id = %s FOR UPDATE", (job.job_id,))
+                locked.set()
+                rechecked.wait(timeout=2.0)
+                conn.rollback()
+
+        def hook(ev: str, meta: dict[str, object]) -> None:
+            if ev == "recheck_durable" and not meta.get("found"):
+                rechecked.set()
+
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lf = pool.submit(hold_queued_row)
+            self.assertTrue(locked.wait(timeout=2.0))
+            cf = pool.submit(queue.claim_job, "gpu:bombadil-4090", "worker-after-rb", lease_s=5.0, wait_s=2.0, lifecycle_hook=hook)
+            self.assertTrue(rechecked.wait(timeout=2.0))
+            lf.result(timeout=2.0)
+            lease = cf.result(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        self.assertIsNotNone(lease)
+        self.assertLess(elapsed, 0.8)
+
+    def test_heartbeat_shortening_notifies_blocked_claimant(self) -> None:
+        queue = self._new_queue()
+        job = self._submit(queue, "shot-hb-shorten", max_attempts=2)
+        lease1 = queue.claim_job("gpu:bombadil-4090", "worker-1", lease_s=10.0, wait_s=1.0)
+        assert lease1 is not None
+        rechecked = threading.Event()
+
+        def hook(ev: str, meta: dict[str, object]) -> None:
+            if ev == "recheck_durable" and not meta.get("found"):
+                rechecked.set()
+
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cf = pool.submit(queue.claim_job, "gpu:bombadil-4090", "worker-2", lease_s=5.0, wait_s=2.0, lifecycle_hook=hook)
+            self.assertTrue(rechecked.wait(timeout=2.0))
+            queue.heartbeat_job(job.job_id, lease1.claim_token, lease_s=0.15)
+            lease2 = cf.result(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        self.assertIsNotNone(lease2)
+        assert lease2 is not None
+        self.assertEqual(lease2.attempt, 2)
+        self.assertLess(elapsed, 0.8)
+
+    def test_terminal_status_rejects_null_outcome_and_inf_seconds(self) -> None:
+        from shared_jobs.event_queue_schema import validate_positive_seconds
+        with self.assertRaises(ValueError):
+            validate_positive_seconds("lease_s", float("inf"))
+        queue = self._new_queue()
+        job = self._submit(queue, "shot-null-outcome", max_attempts=1)
+        assert self.dsn is not None
+        with psycopg.connect(self.dsn, autocommit=True) as conn, self.assertRaises(psycopg.errors.CheckViolation):
+            conn.execute(f"UPDATE {queue.schema}.job_events SET status = 'failed', completed_at = now() WHERE job_id = %s", (job.job_id,))
 
     def test_clean_wheel_includes_shared_jobs_and_imports_isolated(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
