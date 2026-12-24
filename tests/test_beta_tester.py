@@ -199,8 +199,10 @@ class BetaTesterTest(unittest.TestCase):
                     self.assertIn("block_release", b_rec["hold_reasons"])
                     self.assertIn("material_mismatch", b_rec["hold_reasons"])
                     self.assertEqual(b_rec["images"][0]["sha256"], before_sha)
-                    self.assertEqual(len(srv.posts[0]["attachments"]), 4)
+                    self.assertEqual(len(srv.posts[0]["attachments"]), 2)
+                    self.assertEqual(len(srv.posts[1]["attachments"]), 2)
                     self.assertEqual(srv.posts[0]["exclude_family"], "anthropic")
+                    self.assertEqual(b_rec["view_call_ids"], {"desktop": "callvis0001", "phone": "callvis0001"})
 
                     # TARGET image (identical telemetry metadata!) -> SHIP_IT + match -> release_eligible=True, exit 0
                     cap_d.write_bytes(_PNG_TARGET)
@@ -333,6 +335,112 @@ class BetaTesterTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2)
+
+
+    def test_phone_only_failure_and_configurable_review_tier_and_required_controls(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from sov_workflow.beta_tester import run_playwright_beta_journeys
+
+        cap = {
+            "ok": True,
+            "lanes": {"local/aule-llama/qwen4-35b-a3b": {"client": "local", "family": "local", "model": "qwen4-35b-a3b", "review_tier": "standard", "workers": 1, "paused_until": None}},
+        }
+
+        def answer_phone_only(payload: dict[str, Any]) -> dict[str, Any]:
+            self.assertEqual(payload["select"]["review_tier"], "standard")
+            is_phone = "View under review: phone" in payload["prompt"]
+            crit = {
+                "verdict": "BLOCK_RELEASE" if is_phone else "SHIP_IT",
+                "reference_match": "material_mismatch" if is_phone else "match",
+                "would_keep_using": not is_phone,
+                "persona_score_10": 2.0 if is_phone else 9.0,
+                "persona_summary": "Phone input missing." if is_phone else "Desktop matches reference cleanly.",
+                "wins": [], "bugs": [], "ux_friction": [], "stage8_feedback": "Fix phone input before shipping.",
+            }
+            return {"state": "done", "id": "call-p" if is_phone else "call-d", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": json.dumps(crit)}
+
+        srv = _FakeVisionAgent(cap, answer_phone_only)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                td = Path(tmp)
+                d, p = td / "d.png", td / "p.png"
+                d.write_bytes(_PNG_TARGET)
+                p.write_bytes(_PNG_BEFORE)
+                fake_tel = {"ok": True, "journeys": [{"name": "Desktop", "ok": True}], "screenshots": [{"viewport": "desktop", "path": str(d)}, {"viewport": "phone", "path": str(p)}]}
+                with patch("sov_workflow.beta_tester.run_playwright_beta_journeys", return_value=fake_tel):
+                    res = run_beta_evaluation(
+                        program_code="CODEX", repo_slug="sovereignworks/sov-shell", uat_url="http://127.0.0.1:9",
+                        uat_auth_file=None, persona_spec=_GOOD_SPEC, agent_url=srv.url, agent_token="tok",
+                        html_out=td / "o.html", json_out=td / "o.json", screenshots_dir=td,
+                        select_family="local", select_model="qwen4-35b-a3b", select_review_tier="standard",
+                        builder_family="anthropic", reference_desktop=d, reference_phone=d, require_reference=True,
+                    )
+                self.assertEqual(len(srv.posts), 2)
+                self.assertFalse(res["release_eligible"])
+                self.assertEqual(res["verdict"], "BLOCK_RELEASE")
+                self.assertEqual(res["reference_match"], "material_mismatch")
+                self.assertEqual(res["view_call_ids"], {"desktop": "call-d", "phone": "call-p"})
+        finally:
+            srv.close()
+
+        # Deterministic Playwright required_controls code check
+        pw_py = Path("/opt/sovworks/playwright-venv/bin/python")
+        if not pw_py.is_file():
+            self.skipTest("playwright venv not installed")
+
+        class _CtrlPage(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                body = (
+                    b"<!doctype html><style>body{margin:0}#ov{position:fixed;left:10px;top:220px;width:120px;height:40px;z-index:9}</style>"
+                    b"<textarea id='box' style='position:fixed;left:10px;top:10px;width:200px;height:80px'></textarea>"
+                    b"<button id='send' style='display:none'>Send</button>"
+                    b"<button id='cov' style='position:fixed;left:10px;top:220px;width:120px;height:40px;z-index:1'>Undo</button>"
+                    b"<div id='ov'></div>"
+                    b"<button id='dis' style='position:fixed;left:10px;top:320px' disabled>Versions</button>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        psrv = HTTPServer(("127.0.0.1", 0), _CtrlPage)
+        pt = threading.Thread(target=psrv.serve_forever, daemon=True)
+        pt.start()
+        try:
+            spec = {
+                "persona_name": "Ken-Sim", "persona_role": "Novelist", "persona_voice": "Direct",
+                "goals": ["Check controls"],
+                "required_controls": [
+                    {"name": "box", "selector": "#box"},
+                    {"name": "send", "selector": "#send"},
+                    {"name": "undo", "selector": "#cov"},
+                    {"name": "versions", "selector": "#dis"},
+                    {"name": "missing_btn", "selector": "#nope"},
+                ],
+                "journeys": [{"name": "Phone", "viewport": {"width": 390, "height": 844}, "steps": [{"action": "goto", "url": "/"}]}],
+            }
+            with tempfile.TemporaryDirectory() as tmp:
+                tel = run_playwright_beta_journeys(uat_url=f"http://127.0.0.1:{psrv.server_address[1]}", uat_auth_file=None, persona_spec=spec, screenshots_dir=Path(tmp))
+                self.assertFalse(tel["journeys"][0]["ok"])
+                by_name = {c["name"]: c["reason"] for c in tel["journeys"][0]["control_checks"]}
+                self.assertEqual(by_name, {"box": "ok", "send": "hidden", "undo": "covered", "versions": "disabled", "missing_btn": "missing"})
+                elig, reasons = evaluate_release_eligibility(
+                    telemetry=tel, critique={"verdict": "SHIP_IT", "reference_match": "match"},
+                    image_manifest=[{"role": "capture", "view": "desktop"}, {"role": "capture", "view": "phone"}],
+                    reviewer_family="local", builder_family="anthropic",
+                )
+                self.assertFalse(elig)
+                self.assertTrue(any("control_failed:390x844:send:hidden" in r for r in reasons))
+                self.assertTrue(any("control_failed:390x844:undo:covered" in r for r in reasons))
+        finally:
+            psrv.shutdown()
+            psrv.server_close()
+            pt.join(timeout=2)
 
 
 if __name__ == "__main__":

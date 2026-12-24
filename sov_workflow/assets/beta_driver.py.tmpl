@@ -118,6 +118,54 @@ with sync_playwright() as p:
                         break
 
             overflow_px = int(page.evaluate("() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth)"))
+            req_controls = journey.get("required_controls") or spec.get("required_controls") or []
+            control_checks = []
+            for ctrl in req_controls:
+                cname = str(ctrl.get("name") or ctrl.get("selector") or "unnamed")
+                sel = str(ctrl.get("selector") or "").strip()
+                if not sel:
+                    control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": "missing_selector"})
+                    j_ok = False
+                    continue
+                loc = page.locator(sel).first
+                try:
+                    if page.locator(sel).count() < 1:
+                        control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": "missing"})
+                        j_ok = False
+                        continue
+                    if not loc.is_visible():
+                        control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": "hidden"})
+                        j_ok = False
+                        continue
+                    if not loc.is_enabled():
+                        control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": "disabled"})
+                        j_ok = False
+                        continue
+                    box = loc.bounding_box()
+                    if not box or box["width"] <= 0 or box["height"] <= 0:
+                        control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": "zero_box"})
+                        j_ok = False
+                        continue
+                    vw, vh = float(vp["width"]), float(vp["height"])
+                    if box["x"] < -0.5 or box["y"] < -0.5 or box["x"] + box["width"] > vw + 1.0 or box["y"] + box["height"] > vh + 1.0:
+                        control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": "off_screen"})
+                        j_ok = False
+                        continue
+                    uncovered = bool(loc.evaluate("""(el) => {
+                        const r = el.getBoundingClientRect();
+                        const cx = r.left + r.width / 2;
+                        const cy = r.top + r.height / 2;
+                        const hit = document.elementFromPoint(cx, cy);
+                        return Boolean(hit && (el === hit || el.contains(hit) || hit.contains(el)));
+                    }"""))
+                    if not uncovered:
+                        control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": "covered"})
+                        j_ok = False
+                        continue
+                    control_checks.append({"name": cname, "selector": sel, "ok": True, "reason": "ok"})
+                except Exception as exc:
+                    control_checks.append({"name": cname, "selector": sel, "ok": False, "reason": f"error:{str(exc)[:80]}"})
+                    j_ok = False
             small_targets = 0
             if int(vp["width"]) <= 480:
                 small_targets = int(page.evaluate('''() => {
@@ -139,6 +187,7 @@ with sync_playwright() as p:
             "steps_passed": sum(1 for s in step_logs if s["ok"]),
             "steps_total": len(step_logs),
             "steps": step_logs,
+            "control_checks": control_checks,
             "overflow_px": overflow_px,
             "small_mobile_touch_targets": small_targets,
             "post_login_console_errors": console_errors,

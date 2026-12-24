@@ -256,9 +256,14 @@ def evaluate_release_eligibility(
         if require_reference and ("reference", view) not in seen_roles:
             reasons.append(f"missing_evidence:reference:{view}")
     for j in telemetry.get("journeys") or []:
-        if isinstance(j, dict) and j.get("ok") is not True:
+        if not isinstance(j, dict):
+            continue
+        vp = str(j.get("viewport") or j.get("name") or "view")
+        for cc in j.get("control_checks") or []:
+            if isinstance(cc, dict) and cc.get("ok") is not True:
+                reasons.append(f"control_failed:{vp}:{cc.get('name') or 'unnamed'}:{cc.get('reason') or 'failed'}")
+        if j.get("ok") is not True:
             reasons.append(f"required_journey_failed:{j.get('name') or 'unnamed'}")
-            break
     if builder_family:
         bf = builder_family.strip().lower()
         rf = reviewer_family.strip().lower()
@@ -374,6 +379,7 @@ def _call_sov_agent(
     prompt: str,
     select_family: str,
     select_model: str,
+    select_review_tier: str = "top",
     attachments: list[dict[str, str]] | None = None,
     exclude_family: str | None = None,
     timeout_s: float = 240.0,
@@ -388,12 +394,15 @@ def _call_sov_agent(
         )
         if not ok_vis:
             return {"state": "vision_error", "error": vis_err, "id": ""}
+    sel_obj: dict[str, Any] = {"family": select_family, "model": select_model}
+    if select_review_tier.strip():
+        sel_obj["review_tier"] = select_review_tier.strip()
     payload: dict[str, Any] = {
         "prompt": prompt,
         "input_tiers": ["external_ok"],
         "writable_workspace": False,
         "target_repo": repo_slug,
-        "select": {"family": select_family, "model": select_model, "review_tier": "top"},
+        "select": sel_obj,
         "timeout_s": timeout_s,
         "wait_s": 60,
     }
@@ -507,6 +516,104 @@ def render_beta_report_html(record: dict[str, Any]) -> str:
     )
 
 
+def _build_critic_prompt(
+    *,
+    persona_spec: dict[str, Any],
+    program_code: str,
+    uat_url: str,
+    build_id: str,
+    view_label: str,
+    manifest: list[dict[str, Any]],
+    telemetry: dict[str, Any],
+) -> str:
+    img_desc = "\n".join(
+        f"- Image {i + 1}: {m['role']} ({m['view']}, {m['mime']})"
+        for i, m in enumerate(manifest)
+    )
+    return (
+        f"You are {persona_spec['persona_name']}, {persona_spec['persona_role']}.\n"
+        f"Voice & mindset: {persona_spec['persona_voice']}\n"
+        f"View under review: {view_label}\n"
+        f"Your goals while testing {program_code} ({uat_url}, build_id={build_id or 'unspecified'}):\n- "
+        + "\n- ".join(str(g) for g in persona_spec["goals"])
+        + "\n\nAttached screenshots (real rendered output — inspect them directly):\n"
+        + img_desc
+        + "\n\nAnswer both questions directly based on the pixels you see:\n"
+        "1. Does it match the approved reference? Set reference_match to 'match', 'material_mismatch', or 'missing_reference'.\n"
+        "2. Would a stranger keep using it? Set would_keep_using to true or false.\n"
+        "Treat preference-only polish as POLISH_NEEDED + match (advisory); concrete broken layout/missing key elements are material_mismatch or BLOCK_RELEASE.\n"
+        "\n\nTelemetry:\n"
+        f"```json\n{json.dumps(telemetry, indent=2)[:24000]}\n```\n\n"
+        "Return STRICT JSON only:\n"
+        "{\n"
+        '  "verdict": "SHIP_IT" | "POLISH_NEEDED" | "BLOCK_RELEASE",\n'
+        '  "reference_match": "match" | "material_mismatch" | "missing_reference",\n'
+        '  "would_keep_using": true | false,\n'
+        '  "persona_score_10": 8.5,\n'
+        '  "persona_summary": "candid first-person beta-tester verdict (2-4 sentences)",\n'
+        '  "wins": ["concrete thing that worked smoothly"],\n'
+        '  "bugs": [{"severity": "high|medium|low", "title": "...", "detail": "..."}],\n'
+        '  "ux_friction": [{"title": "...", "suggestion": "..."}],\n'
+        '  "stage8_feedback": "concise actionable feedback paragraph ready for Stage 8 Sprint Review"\n'
+        "}\n"
+    )
+
+
+def _merge_critiques(per_view: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    verdict_rank = {"SHIP_IT": 0, "POLISH_NEEDED": 1, "BLOCK_RELEASE": 2}
+    match_rank = {"match": 0, "missing_reference": 1, "material_mismatch": 2}
+    items = list(per_view.items())
+    verdict = max((c["verdict"] for _, c in items), key=lambda v: verdict_rank[v])
+    ref_match = max((c["reference_match"] for _, c in items), key=lambda m: match_rank[m])
+    return {
+        "verdict": verdict,
+        "reference_match": ref_match,
+        "would_keep_using": all(bool(c["would_keep_using"]) for _, c in items),
+        "persona_score_10": min(float(c["persona_score_10"]) for _, c in items),
+        "persona_summary": " | ".join(f"[{v}] {c['persona_summary']}" for v, c in items),
+        "wins": [f"[{v}] {w}" for v, c in items for w in (c.get("wins") or [])],
+        "bugs": [{**b, "view": v} if isinstance(b, dict) else {"title": str(b), "view": v} for v, c in items for b in (c.get("bugs") or [])],
+        "ux_friction": [{**u, "view": v} if isinstance(u, dict) else {"title": str(u), "view": v} for v, c in items for u in (c.get("ux_friction") or [])],
+        "stage8_feedback": " | ".join(f"[{v}] {c['stage8_feedback']}" for v, c in items),
+    }
+
+
+def _invoke_and_parse_critique(
+    *,
+    agent_url: str,
+    agent_token: str,
+    repo_slug: str,
+    prompt: str,
+    select_family: str,
+    select_model: str,
+    select_review_tier: str,
+    attachments: list[dict[str, str]],
+    builder_family: str | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    run = _call_sov_agent(
+        agent_url=agent_url, agent_token=agent_token, repo_slug=repo_slug, prompt=prompt,
+        select_family=select_family, select_model=select_model, select_review_tier=select_review_tier,
+        attachments=attachments, exclude_family=builder_family,
+    )
+    if run.get("state") != "done":
+        return None, run, f"agent_call_failed:{run.get('state')}:{run.get('error')}"
+    reviewer_family = str(run.get("family") or "").strip().lower()
+    if builder_family and (not reviewer_family or reviewer_family == builder_family.strip().lower()):
+        return None, run, "reviewer_not_independent"
+    raw_ans = str(run.get("answer") or "").strip()
+    start, end = raw_ans.find("{"), raw_ans.rfind("}")
+    if start == -1 or end <= start:
+        return None, run, "unparseable_beta_critique"
+    try:
+        critique = json.loads(raw_ans[start : end + 1])
+    except ValueError:
+        return None, run, "invalid_beta_critique_json"
+    ok_c, c_errs = validate_beta_critique(critique, require_visual_fields=True)
+    if not ok_c:
+        return None, run, f"beta_critique_validation_failed:{','.join(c_errs)}"
+    return critique, run, None
+
+
 def run_beta_evaluation(
     *,
     program_code: str,
@@ -521,11 +628,13 @@ def run_beta_evaluation(
     screenshots_dir: Path,
     select_family: str = "codex",
     select_model: str = "gpt-6.3-astra",
+    select_review_tier: str = "top",
     builder_family: str | None = None,
     build_id: str = "",
     reference_desktop: Path | None = None,
     reference_phone: Path | None = None,
     require_reference: bool = False,
+    separate_view_calls: bool = True,
 ) -> dict[str, Any]:
     """Execute Playwright journeys -> vision-grounded independent critique -> release-eligible gate."""
     ok_spec, spec_errs = validate_persona_spec(persona_spec)
@@ -553,64 +662,49 @@ def run_beta_evaluation(
     if img_errs:
         return {"ok": False, "execution_ok": False, "release_eligible": False, "error": "missing_visual_evidence", "hold_reasons": img_errs, "images": image_manifest}
 
-    img_desc = "\n".join(
-        f"- Image {i + 1}: {m['role']} ({m['view']}, {m['mime']})"
-        for i, m in enumerate(image_manifest)
-    )
-    prompt = (
-        f"You are {persona_spec['persona_name']}, {persona_spec['persona_role']}.\n"
-        f"Voice & mindset: {persona_spec['persona_voice']}\n"
-        f"Your goals while testing {program_code} ({uat_url}, build_id={build_id or 'unspecified'}):\n- "
-        + "\n- ".join(str(g) for g in persona_spec["goals"])
-        + "\n\nAttached screenshots (real rendered output — inspect them directly):\n"
-        + img_desc
-        + "\n\nAnswer both questions directly based on the pixels you see:\n"
-        "1. Does it match the approved reference? Set reference_match to 'match', 'material_mismatch', or 'missing_reference'.\n"
-        "2. Would a stranger keep using it? Set would_keep_using to true or false.\n"
-        "Treat preference-only polish as POLISH_NEEDED + match (advisory); concrete broken layout/missing key elements are material_mismatch or BLOCK_RELEASE.\n"
-        "\n\nTelemetry (Desktop 1440x900 + Phone 390x844):\n"
-        f"```json\n{json.dumps(telemetry, indent=2)[:24000]}\n```\n\n"
-        "Return STRICT JSON only:\n"
-        "{\n"
-        '  "verdict": "SHIP_IT" | "POLISH_NEEDED" | "BLOCK_RELEASE",\n'
-        '  "reference_match": "match" | "material_mismatch" | "missing_reference",\n'
-        '  "would_keep_using": true | false,\n'
-        '  "persona_score_10": 8.5,\n'
-        '  "persona_summary": "candid first-person beta-tester verdict (2-4 sentences)",\n'
-        '  "wins": ["concrete thing that worked smoothly"],\n'
-        '  "bugs": [{"severity": "high|medium|low", "title": "...", "detail": "..."}],\n'
-        '  "ux_friction": [{"title": "...", "suggestion": "..."}],\n'
-        '  "stage8_feedback": "concise actionable feedback paragraph ready for Stage 8 Sprint Review"\n'
-        "}\n"
-    )
-    run = _call_sov_agent(
-        agent_url=agent_url,
-        agent_token=agent_token,
-        repo_slug=repo_slug,
-        prompt=prompt,
-        select_family=select_family,
-        select_model=select_model,
-        attachments=attachments,
-        exclude_family=builder_family,
-    )
-    if run.get("state") != "done":
-        err = f"agent_call_failed:{run.get('state')}:{run.get('error')}"
-        return {"ok": False, "execution_ok": False, "release_eligible": False, "error": err, "call_id": run.get("id"), "hold_reasons": [err]}
-    reviewer_family = str(run.get("family") or "").strip().lower()
-    if builder_family and (not reviewer_family or reviewer_family == builder_family.strip().lower()):
-        return {"ok": False, "execution_ok": False, "release_eligible": False, "error": "reviewer_not_independent", "call_id": run.get("id"), "reviewer_family": reviewer_family, "hold_reasons": ["reviewer_not_independent"]}
-
-    raw_ans = str(run.get("answer") or "").strip()
-    start, end = raw_ans.find("{"), raw_ans.rfind("}")
-    if start == -1 or end <= start:
-        return {"ok": False, "execution_ok": False, "release_eligible": False, "error": "unparseable_beta_critique", "call_id": run.get("id"), "hold_reasons": ["unparseable_beta_critique"]}
-    try:
-        critique = json.loads(raw_ans[start : end + 1])
-    except ValueError:
-        return {"ok": False, "execution_ok": False, "release_eligible": False, "error": "invalid_beta_critique_json", "call_id": run.get("id"), "hold_reasons": ["invalid_beta_critique_json"]}
-    ok_c, c_errs = validate_beta_critique(critique, require_visual_fields=True)
-    if not ok_c:
-        return {"ok": False, "execution_ok": False, "release_eligible": False, "error": "beta_critique_validation_failed", "validation_errors": c_errs, "call_id": run.get("id"), "hold_reasons": ["beta_critique_validation_failed"]}
+    if separate_view_calls:
+        view_critiques: dict[str, dict[str, Any]] = {}
+        view_call_ids: dict[str, str] = {}
+        reviewer_family = ""
+        model_used = select_model
+        for view in ("desktop", "phone"):
+            v_atts = [att for att, m in zip(attachments, image_manifest, strict=True) if m["view"] == view]
+            v_man = [m for m in image_manifest if m["view"] == view]
+            prompt = _build_critic_prompt(
+                persona_spec=persona_spec, program_code=program_code, uat_url=uat_url,
+                build_id=build_id, view_label=view, manifest=v_man, telemetry=telemetry,
+            )
+            crit, run, err = _invoke_and_parse_critique(
+                agent_url=agent_url, agent_token=agent_token, repo_slug=repo_slug, prompt=prompt,
+                select_family=select_family, select_model=select_model, select_review_tier=select_review_tier,
+                attachments=v_atts, builder_family=builder_family,
+            )
+            if err or crit is None or run is None:
+                return {"ok": False, "execution_ok": False, "release_eligible": False, "error": err or "view_review_failed", "view": view, "call_id": (run or {}).get("id"), "hold_reasons": [f"{view}:{err}"]}
+            view_critiques[view] = crit
+            view_call_ids[view] = str(run.get("id") or "")
+            reviewer_family = str(run.get("family") or "").strip().lower()
+            model_used = str(run.get("lane_key") or select_model)
+        critique = _merge_critiques(view_critiques)
+        primary_call_id = ",".join(f"{v}:{cid}" for v, cid in view_call_ids.items())
+    else:
+        prompt = _build_critic_prompt(
+            persona_spec=persona_spec, program_code=program_code, uat_url=uat_url,
+            build_id=build_id, view_label="desktop+phone", manifest=image_manifest, telemetry=telemetry,
+        )
+        crit, run, err = _invoke_and_parse_critique(
+            agent_url=agent_url, agent_token=agent_token, repo_slug=repo_slug, prompt=prompt,
+            select_family=select_family, select_model=select_model, select_review_tier=select_review_tier,
+            attachments=attachments, builder_family=builder_family,
+        )
+        if err or crit is None or run is None:
+            return {"ok": False, "execution_ok": False, "release_eligible": False, "error": err or "review_failed", "call_id": (run or {}).get("id"), "hold_reasons": [err or "review_failed"]}
+        critique = crit
+        view_critiques = {}
+        view_call_ids = {"combined": str(run.get("id") or "")}
+        primary_call_id = str(run.get("id") or "")
+        reviewer_family = str(run.get("family") or "").strip().lower()
+        model_used = str(run.get("lane_key") or select_model)
 
     release_eligible, hold_reasons = evaluate_release_eligibility(
         telemetry=telemetry,
@@ -627,10 +721,12 @@ def run_beta_evaluation(
         "build_id": str(build_id),
         "uat_url": uat_url,
         "generated_at": _now_utc(),
-        "model": str(run.get("lane_key") or select_model),
+        "model": model_used,
         "reviewer_family": reviewer_family,
         "builder_family": (builder_family or "").strip().lower(),
-        "call_id": str(run.get("id") or ""),
+        "call_id": primary_call_id,
+        "view_call_ids": view_call_ids,
+        "view_critiques": view_critiques,
         "images": image_manifest,
         "persona": {
             "persona_name": persona_spec["persona_name"],
@@ -658,6 +754,7 @@ def run_beta_evaluation(
         "would_keep_using": critique["would_keep_using"],
         "persona_score_10": critique["persona_score_10"],
         "call_id": record["call_id"],
+        "view_call_ids": view_call_ids,
         "model": record["model"],
         "reviewer_family": reviewer_family,
         "images": image_manifest,
@@ -677,9 +774,11 @@ def main(argv: list[str] | None = None) -> int:
         ("--agent-token-file", {"required": True}), ("--html-out", {"required": True}),
         ("--json-out", {"required": True}), ("--screenshots-dir", {"required": True}),
         ("--select-family", {"default": "codex"}), ("--select-model", {"default": "gpt-6.3-astra"}),
+        ("--select-review-tier", {"default": "top"}),
         ("--builder-family", {"default": ""}), ("--build-id", {"default": ""}),
         ("--reference-desktop", {"default": ""}), ("--reference-phone", {"default": ""}),
         ("--require-reference", {"action": "store_true"}),
+        ("--combined-views", {"action": "store_true"}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
@@ -690,10 +789,12 @@ def main(argv: list[str] | None = None) -> int:
         agent_url=args.agent_url, agent_token=Path(args.agent_token_file).read_text(encoding="utf-8").strip(),
         html_out=Path(args.html_out), json_out=Path(args.json_out), screenshots_dir=Path(args.screenshots_dir),
         select_family=args.select_family, select_model=args.select_model,
+        select_review_tier=args.select_review_tier,
         builder_family=args.builder_family or None, build_id=args.build_id,
         reference_desktop=Path(args.reference_desktop) if args.reference_desktop else None,
         reference_phone=Path(args.reference_phone) if args.reference_phone else None,
         require_reference=bool(args.require_reference),
+        separate_view_calls=not bool(args.combined_views),
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("release_eligible") else 1
