@@ -554,7 +554,7 @@ def run_beta_evaluation(
         return {"ok": False, "execution_ok": False, "release_eligible": False, "error": "missing_visual_evidence", "hold_reasons": img_errs, "images": image_manifest}
 
     img_desc = "\n".join(
-        f"- Image {i + 1}: {m['role']} ({m['view']}, {m['mime']}, sha256={m['sha256'][:12]})"
+        f"- Image {i + 1}: {m['role']} ({m['view']}, {m['mime']})"
         for i, m in enumerate(image_manifest)
     )
     prompt = (
