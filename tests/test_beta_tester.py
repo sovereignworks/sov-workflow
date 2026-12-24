@@ -277,5 +277,63 @@ class BetaTesterTest(unittest.TestCase):
         self.assertIn("reviewer_not_independent", r_same)
 
 
+    def test_playwright_driver_preserves_distinct_desktop_and_phone_same_step_name(self) -> None:
+        import struct
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from sov_workflow.beta_tester import _extract_view_captures, run_playwright_beta_journeys
+
+        pw_py = Path("/opt/sovworks/playwright-venv/bin/python")
+        if not pw_py.is_file():
+            self.skipTest("playwright venv not installed")
+
+        class _Page(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                body = b"<!doctype html><title>Writing</title><p>Hello synthetic writing view</p>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), _Page)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            spec = {
+                "persona_name": "Ken-Sim",
+                "persona_role": "Novelist",
+                "persona_voice": "Direct writer",
+                "goals": ["Capture desktop and phone using same step name"],
+                "journeys": [
+                    {"name": "Desktop", "viewport": {"width": 1440, "height": 900}, "steps": [{"action": "goto", "url": "/"}, {"action": "screenshot", "name": "writing"}]},
+                    {"name": "Phone", "viewport": {"width": 390, "height": 844}, "steps": [{"action": "goto", "url": "/"}, {"action": "screenshot", "name": "writing"}]},
+                ],
+            }
+            with tempfile.TemporaryDirectory() as tmp:
+                shots_dir = Path(tmp) / "shots"
+                tel = run_playwright_beta_journeys(
+                    uat_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                    uat_auth_file=None,
+                    persona_spec=spec,
+                    screenshots_dir=shots_dir,
+                )
+                self.assertTrue(tel.get("ok"), tel)
+                caps = _extract_view_captures(tel, shots_dir)
+                self.assertEqual(set(caps), {"desktop", "phone"})
+                self.assertNotEqual(caps["desktop"].resolve(), caps["phone"].resolve())
+                d_w, d_h = struct.unpack(">II", caps["desktop"].read_bytes()[16:24])
+                p_w, p_h = struct.unpack(">II", caps["phone"].read_bytes()[16:24])
+                self.assertEqual((d_w, d_h), (1440, 900))
+                self.assertEqual((p_w, p_h), (390, 844))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

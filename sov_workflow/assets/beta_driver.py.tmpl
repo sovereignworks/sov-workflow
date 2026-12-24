@@ -106,6 +106,7 @@ with sync_playwright() as p:
                             raise AssertionError(f"selector_count_{cnt}_lt_{min_c}:{step['selector']}")
                     elif act == "screenshot":
                         fname = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(step.get("name") or f"j{j_idx + 1}_s{s_idx + 1}")) + ".png"
+                        fname = f"j{j_idx + 1}_s{s_idx + 1}_{fname}"
                         sp = shots_dir / fname
                         page.screenshot(path=str(sp), full_page=False)
                         all_screenshots.append({"name": fname, "path": str(sp), "caption": label, "viewport": f"{vp['width']}x{vp['height']}"})
