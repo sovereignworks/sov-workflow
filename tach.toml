@@ -48,3 +48,11 @@ depends_on = []
 [[modules]]
 path = "sov_workflow.rsi_council"
 depends_on = ["sov_workflow.exam_runner", "sov_workflow.exam_sandbox", "sov_workflow.exam_scorecard", "sov_workflow.rsi_dossier"]
+
+[[modules]]
+path = "sov_workflow.household_runtime"
+depends_on = ["sov_workflow.runtime"]
+
+[[modules]]
+path = "sov_workflow.butler_linker"
+depends_on = []
