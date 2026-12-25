@@ -18,5 +18,13 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: python3 -m pip install --no-deps -e . && python3 -m pip install "dbos>=3.7,<4" "psycopg[binary]>=3.2" pytest
-      - name: Run full pytest suite (report skips transparently)
-        run: python3 -m pytest -rs --tb=short
+      - name: Run full pytest suite (report skips transparently + JUnit XML)
+        run: python3 -m pytest -rs --tb=short --junitxml=test-results.xml
+      - name: Upload JUnit XML test proof artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sov-test-junit
+          path: test-results.xml
+          if-no-files-found: error
+          retention-days: 14
