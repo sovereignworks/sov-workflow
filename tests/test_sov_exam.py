@@ -81,6 +81,7 @@ class SovExamTests(unittest.TestCase):
             shell_pid = int(shell["pid"])
             self.assertTrue(root_path.is_dir())
             self.assertTrue(manifest["throwaway"])
+            self.assertIs(json.loads((root_path / "agent" / "lanes.json").read_text(encoding="utf-8")).get("auth_gate_enabled"), False)
 
             # 1. Real throwaway sov-agent: ok call + 429 failover + restricted 403
             admin_tok = agent["tokens"]["exam-admin"]
