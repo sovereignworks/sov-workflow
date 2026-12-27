@@ -140,6 +140,7 @@ class ExamSandbox:
         os.chmod(tokens_file, 0o600)
 
         lanes_cfg = {
+            "auth_gate_enabled": False,
             "workspace_root": str(ws_dir),
             "mirror_root": str(mirrors_dir),
             "caller_policies": {
