@@ -33,11 +33,11 @@ def _load_state(path: Path) -> dict[str, Any]:
         return {"fired": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("fired"), dict):
-            return data
-    except (OSError, ValueError):
-        pass
-    return {"fired": {}}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"corrupt_state_file:{path}:{type(exc).__name__}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("fired"), dict):
+        raise ValueError(f"invalid_state_schema:{path}")
+    return data
 
 
 def _save_state(path: Path, state: dict[str, Any]) -> None:
@@ -64,12 +64,18 @@ def _fetch_pr_gh(repo: str, pr_number: int, token_file: Path = DEFAULT_TOKEN_FIL
 
 
 def _post_handoff_mcp(rule: dict[str, Any], merge_sha: str, head_sha: str) -> tuple[bool, str]:
-    if not AGILE_TOKEN_FILE.is_file():
-        return False, "no_agile_token"
-    tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        if not AGILE_TOKEN_FILE.is_file():
+            return False, "no_agile_token"
+        tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return False, type(exc).__name__
     if not tok:
         return False, "empty_agile_token"
-    body = str(rule.get("body") or "").format(repo=rule["repo"], pr_number=rule["pr_number"], merge_sha=merge_sha, head_sha=head_sha)
+    try:
+        body = str(rule.get("body") or "").format(repo=rule["repo"], pr_number=rule["pr_number"], merge_sha=merge_sha, head_sha=head_sha)
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError, OverflowError):
+        return False, "invalid_body_template"
     rpc = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -135,9 +141,32 @@ def evaluate_rules(
     results: list[dict[str, Any]] = []
 
     for rule in rules:
-        rid = str(rule["id"])
-        repo = str(rule["repo"])
-        pr_num = int(rule["pr_number"])
+        if not isinstance(rule, dict):
+            results.append({"id": "<invalid>", "status": "refused_invalid_rule"})
+            continue
+        raw_id = rule.get("id")
+        raw_repo = rule.get("repo")
+        raw_pr = rule.get("pr_number")
+        raw_body = rule.get("body", "")
+        if (
+            not isinstance(raw_id, str)
+            or not isinstance(raw_repo, str)
+            or (raw_body is not None and not isinstance(raw_body, str))
+            or type(raw_pr) is not int
+            or raw_pr <= 0
+            or not raw_id.strip()
+            or "/" not in raw_repo.strip()
+        ):
+            results.append({"id": raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "<invalid>", "status": "refused_invalid_rule"})
+            continue
+        rid = raw_id
+        repo = raw_repo
+        pr_num = raw_pr
+        try:
+            (raw_body or "").format(repo=repo, pr_number=pr_num, merge_sha="0" * 40, head_sha="0" * 40)
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError, OverflowError):
+            results.append({"id": rid, "status": "refused_invalid_rule", "detail": "invalid_body_template"})
+            continue
         expected_head = str(rule.get("expected_head_sha") or "").strip().lower()
         if not SHA40_RE.match(expected_head):
             results.append({"id": rid, "status": "refused_invalid_expected_sha"})
@@ -182,8 +211,9 @@ def main(argv: list[str] | None = None) -> int:
         rules: list[dict[str, Any]] = []
         if args.config.is_file():
             cfg = json.loads(args.config.read_text(encoding="utf-8"))
-            if isinstance(cfg.get("rules"), list):
-                rules = [r for r in cfg["rules"] if isinstance(r, dict)]
+            if not isinstance(cfg, dict) or not isinstance(cfg.get("rules"), list):
+                raise ValueError("invalid_config_schema")
+            rules = cfg["rules"]
         rep = evaluate_rules(rules, state_file=args.state)
         print(json.dumps(rep, indent=2))
         return 0
