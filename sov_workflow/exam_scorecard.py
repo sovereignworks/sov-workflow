@@ -150,9 +150,14 @@ def build_exam_report(
     verified_pocs: list[dict[str, Any]],
     wall_time_s: float,
     stage_errors: list[str] | None = None,
+    stage2_fallback_used: bool = False,
+    stage2_executed_by: str = "",
 ) -> dict[str, Any]:
     errors = list(stage_errors or [])
-    status = "ok" if not errors else "failed"
+    stage1_ok = str(stage1_meta.get("state") or "") == "done" and not any(e.startswith("stage1") for e in errors)
+    stage2_ok = str(stage2_meta.get("state") or "") == "done" and not any(e.startswith(("stage2", "stage 2")) for e in errors)
+    status = "ok" if not errors else ("incomplete" if (stage1_ok or stage2_ok) else "failed")
+    exec_by = stage2_executed_by or str(stage2_meta.get("lane_key") or stage2_meta.get("family") or "")
     confirmed_live, unreproduced_pocs = [p for p in verified_pocs if p.get("confirmed")], [p for p in verified_pocs if not p.get("confirmed")]
     confirmed_ids = {str(p.get("finding_id") or "") for p in confirmed_live if p.get("finding_id")}
     verified_static = [f for f in grounded_findings if f.get("grounded") and str(f.get("id") or "") not in confirmed_ids]
@@ -168,6 +173,8 @@ def build_exam_report(
         "selector": selector,
         "lane_key": stage1_meta.get("lane_key") or stage2_meta.get("lane_key") or "",
         "family": stage1_meta.get("family") or stage2_meta.get("family") or "",
+        "stage2_fallback_used": bool(stage2_fallback_used),
+        "stage2_executed_by": exec_by,
         "repos": repos,
         "mode": mode,
         "confirmed_live_total": len(confirmed_live),
@@ -185,6 +192,8 @@ def build_exam_report(
         "schema_version": "sov.exam.report@1",
         "status": status,
         "errors": errors,
+        "stage2_fallback_used": bool(stage2_fallback_used),
+        "stage2_executed_by": exec_by,
         "scorecard": scorecard,
         "stage1_meta": stage1_meta,
         "stage2_meta": stage2_meta,
@@ -197,11 +206,13 @@ def build_exam_report(
 def render_markdown_report(report: dict[str, Any]) -> str:
     sc = report.get("scorecard") or {}
     sev = sc.get("confirmed_live_by_severity") or {}
+    status = str(report.get("status") or sc.get("status") or "ok")
     lines = [
         f"# SovWorks Deep Exam Report (`{sc.get('lane_key') or sc.get('selector')}`)",
         "",
         "| Metric | Value |",
         "|---|---|",
+        f"| **Status** | `{status}` |",
         f"| **Lane / Family** | `{sc.get('lane_key')}` (`{sc.get('family')}`) |",
         f"| **Repos / Mode** | `{', '.join(sc.get('repos') or [])}` (`{sc.get('mode')}`) |",
         f"| **Confirmed Live Bugs** | **{sc.get('confirmed_live_total', 0)}** (P0: {sev.get('P0', 0)}, P1: {sev.get('P1', 0)}, P2: {sev.get('P2', 0)}) |",
@@ -209,8 +220,17 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"| **False Positives / Noise** | {sc.get('ungrounded_static_total', 0)} ungrounded + {sc.get('unreproduced_poc_total', 0)} unreproduced PoCs |",
         f"| **Wall Time / Tokens** | {sc.get('wall_time_s', 0)}s · {sc.get('input_tokens', 0)} in / {sc.get('output_tokens', 0)} out |",
         "",
-        "## Confirmed Live Bugs (Independent PoC Verified)",
     ]
+    if report.get("stage2_fallback_used") or sc.get("stage2_fallback_used"):
+        exec_by = report.get("stage2_executed_by") or sc.get("stage2_executed_by") or "unknown"
+        lines.extend([f"- **Stage 2 Fallback:** executed by `{exec_by}` after primary provider refusal.", ""])
+    errors = list(report.get("errors") or sc.get("errors") or [])
+    if errors:
+        lines.append("## Incomplete / Stage Errors")
+        for err in errors:
+            lines.append(f"- {err}")
+        lines.append("")
+    lines.append("## Confirmed Live Bugs (Independent PoC Verified)")
     live = report.get("confirmed_live_bugs") or []
     if not live:
         lines.append("- None confirmed against the fresh throwaway stack.")
