@@ -183,6 +183,9 @@ def check_latest_exam(exam_latest: Path = EXAM_LATEST) -> tuple[dict, list[dict]
     if status == "incomplete":
         detail = "; ".join(errors)[:160] or "exam report marked incomplete"
         return {"status": status, "errors": errors}, [{"sev": "SEV2", "code": "exam_incomplete", "detail": detail}]
+    if status == "failed":
+        detail = "; ".join(errors)[:160] or "exam report marked failed"
+        return {"status": status, "errors": errors}, [{"sev": "SEV1", "code": "exam_failed", "detail": detail}]
     return {"status": status, "errors": errors}, []
 
 
@@ -255,9 +258,16 @@ def dispatch_notifications(
         except Exception as exc:
             sent.append(f"kuma_err:{type(exc).__name__}")
 
+    delivered = True
     if new_alerts:
         sender = send_new_fn or _post_agile_alert
-        sent.append(sender(new_alerts, report))
+        send_res = sender(new_alerts, report)
+        sent.append(send_res)
+        agile_ok = bool(send_res) and not any(
+            part.startswith(("agile_err:", "agile:no_token", "agile:empty_token"))
+            for part in send_res.split(",")
+        )
+        webhook_ok = False
         if cfg.get("webhook_url"):
             req = urllib.request.Request(
                 cfg["webhook_url"],
@@ -268,10 +278,14 @@ def dispatch_notifications(
             try:
                 urllib.request.urlopen(req, timeout=10).read()
                 sent.append("webhook")
+                webhook_ok = True
             except Exception as exc:
                 sent.append(f"webhook_err:{type(exc).__name__}")
+        delivered = agile_ok or webhook_ok
 
-    save_alert_keys(curr_keys, state_file)
+    # Only record newly arrived keys after at least one alarm channel succeeded so transient failures retry.
+    keys_to_save = curr_keys if delivered else (prev_keys & curr_keys)
+    save_alert_keys(keys_to_save, state_file)
     return ",".join(s for s in sent if s) or "configured_noop", new_alerts
 
 

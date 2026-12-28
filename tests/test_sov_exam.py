@@ -407,6 +407,13 @@ class SovExamTests(unittest.TestCase):
             self.assertEqual(seen_sel[-1], {"client": "claude", "model": "claude-opus-5-5"})
             self.assertIn("claude/anthropic-sub/claude-opus-5-5", render_markdown_report(rep_fb))
 
+            from unittest.mock import patch
+            with patch("sov_workflow.exam_runner.run_exam", return_value=rep_inc), patch("sov_workflow.exam_runner.load_agent_token", return_value="tok"):
+                self.assertEqual(exam_main(["run", "--select", '{"client":"codex"}', "--repos", "demo-repo", "--out-json", str(fake_root / "inc.json")]), 0)
+            rep_failed_only = {"schema_version": "sov.exam.report@1", "status": "failed", "errors": ["boom"], "scorecard": {}}
+            with patch("sov_workflow.exam_runner.run_exam", return_value=rep_failed_only), patch("sov_workflow.exam_runner.load_agent_token", return_value="tok"):
+                self.assertEqual(exam_main(["run", "--select", '{"client":"codex"}', "--repos", "demo-repo", "--out-json", str(fake_root / "fail.json")]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

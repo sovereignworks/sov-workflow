@@ -77,6 +77,40 @@ class TestWatchdogAlerts(unittest.TestCase):
             info_ok, alerts_ok = wd.check_latest_exam(latest)
             self.assertEqual((info_ok["status"], alerts_ok), ("ok", []))
 
+            latest.write_text(
+                json.dumps({"status": "failed", "errors": ["stage1_call_not_done:failed:timeout"]}),
+                encoding="utf-8",
+            )
+            info_f, alerts_f = wd.check_latest_exam(latest)
+            self.assertEqual(info_f["status"], "failed")
+            self.assertEqual(len(alerts_f), 1)
+            self.assertEqual((alerts_f[0]["sev"], alerts_f[0]["code"]), ("SEV1", "exam_failed"))
+
+    def test_failed_notification_does_not_ack_new_alert_key(self) -> None:
+        wd = _load_watchdog()
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            no_cfg = Path(td) / "no_cfg.json"
+            alert = {"sev": "SEV2", "code": "exam_incomplete", "detail": "refused"}
+            rep = {"checked_at": "2026-12-28T00:00:00Z", "status": "WARN", "alert_count": 1, "alerts": [alert]}
+
+            res1, n1 = wd.dispatch_notifications(
+                rep, state_file=state, alert_cfg_path=no_cfg,
+                send_new_fn=lambda _a, _r: "agile_err:neon:URLError",
+            )
+            self.assertIn("agile_err", res1)
+            self.assertEqual(len(n1), 1)
+            self.assertEqual(wd.load_prev_alert_keys(state), set())
+
+            # Retry succeeds and acks the alert key
+            res2, n2 = wd.dispatch_notifications(
+                rep, state_file=state, alert_cfg_path=no_cfg,
+                send_new_fn=lambda _a, _r: "agile:neon",
+            )
+            self.assertEqual(res2, "agile:neon")
+            self.assertEqual(len(n2), 1)
+            self.assertEqual(wd.load_prev_alert_keys(state), {"SEV2:exam_incomplete"})
+
 
 if __name__ == "__main__":
     unittest.main()
