@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Weekly SovereignWorks deep sov-exam archival runner (Tier 3).
+# Always updates latest.{json,md} whenever a report file is written (even if incomplete)
+# so readers never mistake an older report for the newest run.
+set -euo pipefail
+
+OUT_DIR="/var/lib/sovworks/exam-reports"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+DEFAULT_SELECT='{"client":"codex","model":"gpt-6.3-astra"}'
+SELECT_JSON="${SOV_WEEKLY_EXAM_SELECT:-$DEFAULT_SELECT}"
+FALLBACK_JSON="${SOV_WEEKLY_EXAM_STAGE2_FALLBACK_SELECT:-}"
+REPOS="${SOV_WEEKLY_EXAM_REPOS:-sov-agent,sov-agile,sov-qa,sov-control,sov-shell}"
+
+OUT_JSON="${OUT_DIR}/exam_${TS}.json"
+OUT_MD="${OUT_DIR}/exam_${TS}.md"
+
+mkdir -p "$OUT_DIR"
+export PYTHONPATH="/opt/sovworks/sov-workflow/current"
+export SOV_REPOS_ROOT="/home/neon/work"
+
+EXTRA_ARGS=()
+if [ -n "$FALLBACK_JSON" ]; then
+  EXTRA_ARGS+=(--stage2-fallback-select "$FALLBACK_JSON")
+fi
+
+set +e
+/usr/bin/python3 -m sov_workflow.exam_runner run \
+  --select "$SELECT_JSON" \
+  --repos "$REPOS" \
+  --mode full \
+  --agent-token-file /etc/sovworks/agent_token_neon \
+  --deadline-s 900 \
+  --out-json "$OUT_JSON" \
+  --out-md "$OUT_MD" \
+  "${EXTRA_ARGS[@]}"
+RC=$?
+set -e
+
+if [ -s "$OUT_JSON" ]; then
+  ln -sfn "$OUT_JSON" "${OUT_DIR}/latest.json"
+fi
+if [ -s "$OUT_MD" ]; then
+  ln -sfn "$OUT_MD" "${OUT_DIR}/latest.md"
+fi
+
+exit "$RC"

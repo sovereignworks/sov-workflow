@@ -313,6 +313,99 @@ class SovExamTests(unittest.TestCase):
         self.assertIn("multi-tenant RBAC", sp)
         lp = build_live_prompt({"sov_agent": {"url": "http://127.0.0.1:1"}, "sov_shell": None}, [])
         self.assertIn("3-5 highest-impact Tier-1", lp)
+        self.assertIn("authorized correctness and safety verification QA", lp)
+
+    def test_stage2_provider_refusal_marks_incomplete_exits_zero_and_supports_fallback(self) -> None:
+        class FakeSandbox:
+            def __init__(self, **_kw):
+                self.m = {"throwaway": True, "sov_agent": {"url": "http://127.0.0.1:1"}, "sov_shell": None}
+
+            def __enter__(self):
+                return self.m
+
+            def __exit__(self, *_a):
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td)
+            (fake_root / "demo-repo").mkdir()
+            (fake_root / "demo-repo" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+            def refused_stage2(_url, _tok, payload, **_kw):
+                if "Stage 2" in str(payload.get("prompt") or ""):
+                    return {
+                        "id": "c2",
+                        "state": "failed",
+                        "lane_key": "codex/openai-sub/gpt-6.3-astra",
+                        "family": "openai",
+                        "error": "This content was flagged for possible cybersecurity risk.",
+                    }
+                return {
+                    "id": "c1",
+                    "state": "done",
+                    "lane_key": "codex/openai-sub/gpt-6.3-astra",
+                    "family": "openai",
+                    "answer": json.dumps({"findings": [{"id": "F-1", "severity": "P1", "repo": "demo-repo", "file": "mod.py", "line": 1, "title": "Grounded", "live_hypothesis": "test"}]}),
+                }
+
+            rep_inc = run_exam(
+                select={"client": "codex", "model": "gpt-6.3-astra"},
+                repos=["demo-repo"],
+                mode="full",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=refused_stage2,
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(rep_inc["status"], "incomplete")
+            self.assertTrue(any("stage 2 not done: refused by provider" in e for e in rep_inc["errors"]))
+            md = render_markdown_report(rep_inc)
+            self.assertIn("`incomplete`", md)
+            self.assertIn("stage 2 not done: refused by provider", md)
+
+            seen_sel: list[dict] = []
+
+            def fallback_succeeds(_url, _tok, payload, **_kw):
+                seen_sel.append(dict(payload["select"]))
+                if "Stage 2" in str(payload.get("prompt") or ""):
+                    if payload["select"].get("client") == "codex":
+                        return {
+                            "id": "c2a",
+                            "state": "failed",
+                            "lane_key": "codex/openai-sub/gpt-6.3-astra",
+                            "family": "openai",
+                            "error": "This content was flagged for possible cybersecurity risk.",
+                        }
+                    return {
+                        "id": "c2b",
+                        "state": "done",
+                        "lane_key": "claude/anthropic-sub/claude-opus-5-5",
+                        "family": "anthropic",
+                        "answer": json.dumps({"pocs": []}),
+                    }
+                return {
+                    "id": "c1",
+                    "state": "done",
+                    "lane_key": "codex/openai-sub/gpt-6.3-astra",
+                    "family": "openai",
+                    "answer": json.dumps({"findings": []}),
+                }
+
+            rep_fb = run_exam(
+                select={"client": "codex", "model": "gpt-6.3-astra"},
+                stage2_fallback_select={"client": "claude", "model": "claude-opus-5-5"},
+                repos=["demo-repo"],
+                mode="full",
+                token="tok",
+                repos_root=fake_root,
+                call_fn=fallback_succeeds,
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(rep_fb["status"], "ok")
+            self.assertTrue(rep_fb["stage2_fallback_used"])
+            self.assertEqual(rep_fb["stage2_executed_by"], "claude/anthropic-sub/claude-opus-5-5")
+            self.assertEqual(seen_sel[-1], {"client": "claude", "model": "claude-opus-5-5"})
+            self.assertIn("claude/anthropic-sub/claude-opus-5-5", render_markdown_report(rep_fb))
 
 
 if __name__ == "__main__":
