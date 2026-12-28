@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -318,35 +319,39 @@ def dispatch_notifications(
 
 
 def main() -> int:
-    timers, a1 = _check_timers()
-    backups, a2 = _check_backups()
-    agent, a3 = _check_agent_stuck()
-    agile, a4 = _check_agile_progress()
-    smoke, a5 = _check_uat_smoke()
-    exam, a6 = check_latest_exam()
-    alerts = a1 + a2 + a3 + a4 + a5 + a6
-    has_sev1 = any(a["sev"] == "SEV1" for a in alerts)
-    report: dict[str, Any] = {
-        "checked_at": datetime.now(UTC).isoformat(),
-        "status": "CRITICAL" if has_sev1 else ("WARN" if alerts else "OK"),
-        "quiet_hours_et": _is_quiet_hours_et(),
-        "alert_count": len(alerts),
-        "alerts": alerts,
-        "timers": timers,
-        "backups": backups,
-        "agent": agent,
-        "agile": agile,
-        "uat_smoke": smoke,
-        "exam": exam,
-    }
-    notify_res, new_alerts = dispatch_notifications(report)
-    report["new_alert_count"] = len(new_alerts)
-    report["notify_result"] = notify_res
-    if OUT_JSON.parent.is_dir():
-        OUT_JSON.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        subprocess.run(["chown", "sovworks-uat:sovworks-uat", str(OUT_JSON)], check=False)
-    print(json.dumps(report, indent=2))
-    return 1 if has_sev1 else 0
+    try:
+        timers, a1 = _check_timers()
+        backups, a2 = _check_backups()
+        agent, a3 = _check_agent_stuck()
+        agile, a4 = _check_agile_progress()
+        smoke, a5 = _check_uat_smoke()
+        exam, a6 = check_latest_exam()
+        alerts = a1 + a2 + a3 + a4 + a5 + a6
+        has_sev1 = any(a["sev"] == "SEV1" for a in alerts)
+        report: dict[str, Any] = {
+            "checked_at": datetime.now(UTC).isoformat(),
+            "status": "CRITICAL" if has_sev1 else ("WARN" if alerts else "OK"),
+            "quiet_hours_et": _is_quiet_hours_et(),
+            "alert_count": len(alerts),
+            "alerts": alerts,
+            "timers": timers,
+            "backups": backups,
+            "agent": agent,
+            "agile": agile,
+            "uat_smoke": smoke,
+            "exam": exam,
+        }
+        notify_res, new_alerts = dispatch_notifications(report)
+        report["new_alert_count"] = len(new_alerts)
+        report["notify_result"] = notify_res
+        if OUT_JSON.parent.is_dir():
+            OUT_JSON.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            subprocess.run(["chown", "sovworks-uat:sovworks-uat", str(OUT_JSON)], check=False)
+        print(json.dumps(report, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"sov-ops-watchdog error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

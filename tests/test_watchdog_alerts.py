@@ -111,6 +111,41 @@ class TestWatchdogAlerts(unittest.TestCase):
             self.assertEqual(len(n2), 1)
             self.assertEqual(wd.load_prev_alert_keys(state), {"SEV2:exam_incomplete"})
 
+    def test_main_exits_zero_on_sev1_findings_and_nonzero_on_crash(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+
+        wd = _load_watchdog()
+        sev1 = [{"sev": "SEV1", "code": "timer_service_failed", "detail": "unit failed"}]
+        with tempfile.TemporaryDirectory() as td:
+            wd.OUT_JSON = Path(td) / "watchdog.json"
+            buf = io.StringIO()
+            with (
+                patch.object(wd, "_check_timers", return_value=({}, sev1)),
+                patch.object(wd, "_check_backups", return_value=({}, [])),
+                patch.object(wd, "_check_agent_stuck", return_value=({}, [])),
+                patch.object(wd, "_check_agile_progress", return_value=({}, [])),
+                patch.object(wd, "_check_uat_smoke", return_value=({}, [])),
+                patch.object(wd, "check_latest_exam", return_value=({"status": "ok"}, [])),
+                patch.object(wd, "dispatch_notifications", return_value=("kuma:down,agile:neon", sev1)),
+                redirect_stdout(buf),
+            ):
+                rc = wd.main()
+            self.assertEqual(rc, 0)
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(rep["status"], "CRITICAL")
+            self.assertEqual(rep["alert_count"], 1)
+
+            err_buf = io.StringIO()
+            with (
+                patch.object(wd, "_check_timers", side_effect=RuntimeError("systemctl broken")),
+                redirect_stderr(err_buf),
+            ):
+                rc_err = wd.main()
+            self.assertEqual(rc_err, 1)
+            self.assertIn("RuntimeError: systemctl broken", err_buf.getvalue())
+
     def test_post_agile_alert_rejects_jsonrpc_and_tool_errors(self) -> None:
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
