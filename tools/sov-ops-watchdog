@@ -224,12 +224,27 @@ def _post_agile_alert(new_alerts: list[dict[str, Any]], report: dict[str, Any]) 
         req = urllib.request.Request(
             AGILE_MCP_URL,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
-                resp.read()
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8", errors="replace")
+            if not (200 <= status < 300):
+                results.append(f"agile_err:{rcpt}:HTTP{status}")
+                continue
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                results.append(f"agile_err:{rcpt}:InvalidEnvelope")
+                continue
+            if parsed.get("error"):
+                results.append(f"agile_err:{rcpt}:RpcError")
+                continue
+            result = parsed.get("result")
+            if isinstance(result, dict) and result.get("isError"):
+                results.append(f"agile_err:{rcpt}:ToolError")
+                continue
             results.append(f"agile:{rcpt}")
         except Exception as exc:
             results.append(f"agile_err:{rcpt}:{type(exc).__name__}")
