@@ -154,20 +154,32 @@ class TestDepWake(unittest.TestCase):
             cfg.write_text("[]", encoding="utf-8")
             self.assertEqual(mod.main(["--config", str(cfg), "--state", str(state)]), 1)
 
-            # Malformed rules are refused individually without aborting later rules
+            # Malformed rules (including non-dict and bad body template) are refused individually without aborting later healthy rules
+            pr_ok = {"state": "closed", "merged": True, "head": {"sha": HEAD_GOOD}, "merge_commit_sha": MERGE_SHA}
             res = mod.evaluate_rules(
                 [
+                    None,
                     {"repo": "sovereignworks/demo"},
                     {"id": "bad-pr", "repo": "sovereignworks/demo", "pr_number": 0, "expected_head_sha": HEAD_GOOD},
+                    {"id": "bad-tpl", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{missing}"},
                     {"id": "bad-sha", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": "short"},
+                    {"id": "good-after", "repo": "sovereignworks/demo", "pr_number": 2, "expected_head_sha": HEAD_GOOD, "body": "ok {merge_sha}"},
                 ],
                 state_file=state,
-                fetch_pr=lambda _r, _n: {},
+                fetch_pr=lambda _r, _n: pr_ok,
                 fire_action=lambda *_a: (True, "ok"),
             )
+            self.assertEqual(res["rule_count"], 6)
             self.assertEqual(
                 [r["status"] for r in res["results"]],
-                ["refused_invalid_rule", "refused_invalid_rule", "refused_invalid_expected_sha"],
+                [
+                    "refused_invalid_rule",
+                    "refused_invalid_rule",
+                    "refused_invalid_rule",
+                    "refused_invalid_rule",
+                    "refused_invalid_expected_sha",
+                    "fired",
+                ],
             )
 
             # Unreadable token file returns (False, "PermissionError") instead of crashing

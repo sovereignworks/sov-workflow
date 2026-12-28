@@ -72,7 +72,10 @@ def _post_handoff_mcp(rule: dict[str, Any], merge_sha: str, head_sha: str) -> tu
         return False, type(exc).__name__
     if not tok:
         return False, "empty_agile_token"
-    body = str(rule.get("body") or "").format(repo=rule["repo"], pr_number=rule["pr_number"], merge_sha=merge_sha, head_sha=head_sha)
+    try:
+        body = str(rule.get("body") or "").format(repo=rule["repo"], pr_number=rule["pr_number"], merge_sha=merge_sha, head_sha=head_sha)
+    except (KeyError, IndexError, ValueError):
+        return False, "invalid_body_template"
     rpc = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -138,6 +141,9 @@ def evaluate_rules(
     results: list[dict[str, Any]] = []
 
     for rule in rules:
+        if not isinstance(rule, dict):
+            results.append({"id": "<invalid>", "status": "refused_invalid_rule"})
+            continue
         rid = str(rule.get("id") or "").strip()
         repo = str(rule.get("repo") or "").strip()
         try:
@@ -147,6 +153,11 @@ def evaluate_rules(
             continue
         if not rid or "/" not in repo or pr_num <= 0:
             results.append({"id": rid or "<missing>", "status": "refused_invalid_rule"})
+            continue
+        try:
+            str(rule.get("body") or "").format(repo=repo, pr_number=pr_num, merge_sha="0" * 40, head_sha="0" * 40)
+        except (KeyError, IndexError, ValueError):
+            results.append({"id": rid, "status": "refused_invalid_rule", "detail": "invalid_body_template"})
             continue
         expected_head = str(rule.get("expected_head_sha") or "").strip().lower()
         if not SHA40_RE.match(expected_head):
@@ -194,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = json.loads(args.config.read_text(encoding="utf-8"))
             if not isinstance(cfg, dict) or not isinstance(cfg.get("rules"), list):
                 raise ValueError("invalid_config_schema")
-            rules = [r for r in cfg["rules"] if isinstance(r, dict)]
+            rules = cfg["rules"]
         rep = evaluate_rules(rules, state_file=args.state)
         print(json.dumps(rep, indent=2))
         return 0
