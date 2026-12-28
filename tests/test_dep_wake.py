@@ -162,6 +162,8 @@ class TestDepWake(unittest.TestCase):
                     {"repo": "sovereignworks/demo"},
                     {"id": "bad-pr", "repo": "sovereignworks/demo", "pr_number": 0, "expected_head_sha": HEAD_GOOD},
                     {"id": "bad-tpl", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{missing}"},
+                    {"id": "bad-attr", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{repo.missing}"},
+                    {"id": "bad-idx", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{pr_number[0]}"},
                     {"id": "bad-sha", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": "short"},
                     {"id": "good-after", "repo": "sovereignworks/demo", "pr_number": 2, "expected_head_sha": HEAD_GOOD, "body": "ok {merge_sha}"},
                 ],
@@ -169,10 +171,12 @@ class TestDepWake(unittest.TestCase):
                 fetch_pr=lambda _r, _n: pr_ok,
                 fire_action=lambda *_a: (True, "ok"),
             )
-            self.assertEqual(res["rule_count"], 6)
+            self.assertEqual(res["rule_count"], 8)
             self.assertEqual(
                 [r["status"] for r in res["results"]],
                 [
+                    "refused_invalid_rule",
+                    "refused_invalid_rule",
                     "refused_invalid_rule",
                     "refused_invalid_rule",
                     "refused_invalid_rule",
@@ -181,6 +185,20 @@ class TestDepWake(unittest.TestCase):
                     "fired",
                 ],
             )
+
+            # Preserves exact receipt key for IDs with surrounding whitespace (no re-fire on upgrade)
+            ws_state = td / "ws_state.json"
+            ws_state.write_text(
+                json.dumps({"fired": {f" r1 :sovereignworks/demo#1:{MERGE_SHA}": {"fired_at": "t", "head_sha": HEAD_GOOD, "merge_sha": MERGE_SHA}}}),
+                encoding="utf-8",
+            )
+            ws_res = mod.evaluate_rules(
+                [{"id": " r1 ", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{merge_sha}"}],
+                state_file=ws_state,
+                fetch_pr=lambda _r, _n: pr_ok,
+                fire_action=lambda *_a: (_ for _ in ()).throw(AssertionError("must not re-fire")),
+            )
+            self.assertEqual(ws_res["results"][0]["status"], "skipped_already_fired")
 
             # Unreadable token file returns (False, "PermissionError") instead of crashing
             if os.geteuid() != 0:

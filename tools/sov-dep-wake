@@ -74,7 +74,7 @@ def _post_handoff_mcp(rule: dict[str, Any], merge_sha: str, head_sha: str) -> tu
         return False, "empty_agile_token"
     try:
         body = str(rule.get("body") or "").format(repo=rule["repo"], pr_number=rule["pr_number"], merge_sha=merge_sha, head_sha=head_sha)
-    except (KeyError, IndexError, ValueError):
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError):
         return False, "invalid_body_template"
     rpc = {
         "jsonrpc": "2.0",
@@ -144,19 +144,21 @@ def evaluate_rules(
         if not isinstance(rule, dict):
             results.append({"id": "<invalid>", "status": "refused_invalid_rule"})
             continue
-        rid = str(rule.get("id") or "").strip()
-        repo = str(rule.get("repo") or "").strip()
+        raw_id = rule.get("id")
+        raw_repo = rule.get("repo")
+        rid = str(raw_id) if raw_id is not None else ""
+        repo = str(raw_repo) if raw_repo is not None else ""
         try:
             pr_num = int(rule["pr_number"])
         except (KeyError, TypeError, ValueError):
-            results.append({"id": rid or "<missing>", "status": "refused_invalid_rule"})
+            results.append({"id": rid.strip() or "<missing>", "status": "refused_invalid_rule"})
             continue
-        if not rid or "/" not in repo or pr_num <= 0:
-            results.append({"id": rid or "<missing>", "status": "refused_invalid_rule"})
+        if not rid.strip() or "/" not in repo.strip() or pr_num <= 0:
+            results.append({"id": rid.strip() or "<missing>", "status": "refused_invalid_rule"})
             continue
         try:
             str(rule.get("body") or "").format(repo=repo, pr_number=pr_num, merge_sha="0" * 40, head_sha="0" * 40)
-        except (KeyError, IndexError, ValueError):
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError):
             results.append({"id": rid, "status": "refused_invalid_rule", "detail": "invalid_body_template"})
             continue
         expected_head = str(rule.get("expected_head_sha") or "").strip().lower()
