@@ -190,7 +190,7 @@ def _classify_dir_ancestor(
     mirror_dir: Path,
     live_path: Path,
     main_sha: str,
-    main_exp_keys: set[str],
+    main_exp: dict[str, str],
     act_map: dict[str, str],
     ignore: dict[str, str],
     stale_rollout_days: int,
@@ -211,7 +211,7 @@ def _classify_dir_ancestor(
         return "unknown_live_drift", live_sha[:12], None
     extra_vs_live = act_map.keys() - live_exp.keys()
     # Never treat a live file tracked on main with unexpected bytes as an ignorable ancestor extra.
-    if any(p in main_exp_keys for p in extra_vs_live):
+    if any(p in main_exp and main_exp[p] != act_map[p] for p in extra_vs_live):
         return "unknown_live_drift", live_sha[:12], None
     unignored_missing = [p for p in (live_exp.keys() - act_map.keys()) if _matching_ignore_reason(p, ignore) is None]
     unignored_extra = [p for p in extra_vs_live if _matching_ignore_reason(p, ignore) is None]
@@ -327,7 +327,7 @@ def check_target(
     }
     if not ok:
         drift_kind, live_sha, behind_days = _classify_dir_ancestor(
-            mirror_dir, live_path, sha, set(exp_map.keys()), act_map, ignore, stale_rollout_days
+            mirror_dir, live_path, sha, exp_map, act_map, ignore, stale_rollout_days
         )
         out["drift_kind"] = drift_kind
         if live_sha:
@@ -416,7 +416,6 @@ def _signature_for(findings: list[dict[str, Any]]) -> str:
                 "name": f.get("name"),
                 "drift_kind": f.get("drift_kind"),
                 "live_sha": f.get("live_sha"),
-                "main_sha": None if f.get("error") else f.get("main_sha"),
                 "error": f.get("error"),
                 "modified_count": f.get("modified_count", len(f.get("modified", []))),
                 "missing_count": f.get("missing_count", len(f.get("missing", []))),

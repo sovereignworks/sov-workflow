@@ -579,6 +579,35 @@ class TestLiveDriftCheck(unittest.TestCase):
             r_after = mod.run_drift_check(t_err, notify=False)
             self.assertEqual(mod._signature_for(r_before["results"]), mod._signature_for(r_after["results"]))
 
+            # Same rule for single-file modified alarm across unrelated README commit on main.
+            t_file = [{"name": "f_old", "kind": "file", "repo": "demo", "mirror_dir": str(bare), "repo_path": "README.md", "live_path": str(live_dir / "README.md")}]
+            f1 = mod.run_drift_check(t_file, notify=False)
+            (work / "extra.md").write_text("unrelated\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "extra.md"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "unrelated 2"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+            f2 = mod.run_drift_check(t_file, notify=False)
+            self.assertEqual(mod._signature_for(f1["results"]), mod._signature_for(f2["results"]))
+
+            # Ignored ancestor-extra file whose bytes MATCH main exactly stays recent_rollout_pending.
+            (work / "stamp.txt").write_text("gen\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "stamp.txt"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "add stamp"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+            live2 = td / "live2"
+            live2.mkdir()
+            (live2 / "SOURCE_SHA").write_text(f"{anc_sha}\n", encoding="utf-8")
+            (live2 / "old.py").write_text("orig\n", encoding="utf-8")
+            (live2 / "README.md").write_text("v1\n", encoding="utf-8")
+            (live2 / "stamp.txt").write_text("gen\n", encoding="utf-8")
+            r_match = mod.run_drift_check(
+                [{"name": "svc2", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live2)}],
+                ignore_patterns={"SOURCE_SHA": "deploy stamp", "stamp.txt": "generated"},
+                stale_rollout_days=7,
+                notify=False,
+            )
+            self.assertEqual(r_match["results"][0]["drift_kind"], "recent_rollout_pending", r_match["results"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
