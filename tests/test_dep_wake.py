@@ -135,6 +135,55 @@ class TestDepWake(unittest.TestCase):
                     ok, detail = mod._post_handoff_mcp(rule, MERGE_SHA, HEAD_GOOD)
                     self.assertEqual((ok, detail), (True, "ok"))
 
+    def test_corrupt_state_invalid_config_malformed_rule_and_unreadable_token(self) -> None:
+        import os
+
+        mod = _load()
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            state = td / "state.json"
+            cfg = td / "cfg.json"
+
+            # Corrupt state file MUST fail closed instead of resetting fired receipts
+            state.write_text("{corrupt json", encoding="utf-8")
+            cfg.write_text(json.dumps({"rules": []}), encoding="utf-8")
+            self.assertEqual(mod.main(["--config", str(cfg), "--state", str(state)]), 1)
+
+            # Non-dict JSON config MUST fail loudly
+            state.unlink()
+            cfg.write_text("[]", encoding="utf-8")
+            self.assertEqual(mod.main(["--config", str(cfg), "--state", str(state)]), 1)
+
+            # Malformed rules are refused individually without aborting later rules
+            res = mod.evaluate_rules(
+                [
+                    {"repo": "sovereignworks/demo"},
+                    {"id": "bad-pr", "repo": "sovereignworks/demo", "pr_number": 0, "expected_head_sha": HEAD_GOOD},
+                    {"id": "bad-sha", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": "short"},
+                ],
+                state_file=state,
+                fetch_pr=lambda _r, _n: {},
+                fire_action=lambda *_a: (True, "ok"),
+            )
+            self.assertEqual(
+                [r["status"] for r in res["results"]],
+                ["refused_invalid_rule", "refused_invalid_rule", "refused_invalid_expected_sha"],
+            )
+
+            # Unreadable token file returns (False, "PermissionError") instead of crashing
+            if os.geteuid() != 0:
+                tok = td / "tok"
+                tok.write_text("secret\n", encoding="utf-8")
+                os.chmod(tok, 0)
+                try:
+                    with mock.patch.object(mod, "AGILE_TOKEN_FILE", tok):
+                        self.assertEqual(
+                            mod._post_handoff_mcp({"id": "r1", "repo": "a/b", "pr_number": 1, "body": "x"}, MERGE_SHA, HEAD_GOOD),
+                            (False, "PermissionError"),
+                        )
+                finally:
+                    os.chmod(tok, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()
