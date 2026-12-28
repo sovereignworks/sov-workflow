@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 OUT_JSON = Path("/var/lib/sovworks/uat/site/ops_health.json")
 ALERT_CFG = Path("/etc/sovworks/alert_config.json")
 ALERT_STATE = Path("/var/lib/sovworks/watchdog_alert_state.json")
-AGILE_URL = "http://127.0.0.1:18780"
+AGILE_MCP_URL = "http://127.0.0.1:18780/mcp"
 AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_neon")
 EXAM_LATEST = Path("/var/lib/sovworks/exam-reports/latest.json")
 BACKUP_META = Path("/var/backups/sovworks/latest.json")
@@ -207,19 +207,29 @@ def _post_agile_alert(new_alerts: list[dict[str, Any]], report: dict[str, Any]) 
     )
     results = []
     for rcpt in recipients:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "post_handoff",
+                "arguments": {
+                    "recipient": rcpt,
+                    "topic": topic[:120],
+                    "body": body,
+                    "ref_id": "watchdog-alert",
+                },
+            },
+        }
         req = urllib.request.Request(
-            f"{AGILE_URL}/rpc/post_handoff",
-            data=json.dumps({
-                "recipient": rcpt,
-                "topic": topic[:120],
-                "body": body,
-                "ref_id": "watchdog-alert",
-            }).encode("utf-8"),
+            AGILE_MCP_URL,
+            data=json.dumps(payload).encode("utf-8"),
             headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
             method="POST",
         )
         try:
-            urllib.request.urlopen(req, timeout=10).read()
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                resp.read()
             results.append(f"agile:{rcpt}")
         except Exception as exc:
             results.append(f"agile_err:{rcpt}:{type(exc).__name__}")
