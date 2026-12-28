@@ -128,6 +128,7 @@ class TestWatchdogAlerts(unittest.TestCase):
                 patch.object(wd, "_check_agile_progress", return_value=({}, [])),
                 patch.object(wd, "_check_uat_smoke", return_value=({}, [])),
                 patch.object(wd, "check_latest_exam", return_value=({"status": "ok"}, [])),
+                patch.object(wd, "check_queued_ci_runs", return_value=({"stale_runs": [], "errors": {}}, [])),
                 patch.object(wd, "dispatch_notifications", return_value=("kuma:down,agile:neon", sev1)),
                 redirect_stdout(buf),
             ):
@@ -245,6 +246,46 @@ class TestWatchdogAlerts(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_check_queued_ci_runs_alerts_over_threshold_and_reports_errors(self) -> None:
+        from datetime import UTC, datetime
+
+        wd = _load_watchdog()
+        now = datetime(2026, 12, 28, 9, 0, 0, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "alert_config.json"
+            cfg.write_text(
+                json.dumps({
+                    "ci_queue_max_minutes": 30,
+                    "ci_queue_repos": [
+                        "sovereignworks/sov-agile",
+                        "sovereignworks/sov-agent",
+                        "sovereignworks/sov-control",
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            def fake_fetch(repo: str) -> list[dict]:
+                if repo.endswith("/sov-agile"):
+                    return [
+                        {"id": 101, "name": "ci", "status": "queued", "created_at": "2026-12-28T08:00:00Z"},
+                        {"id": 102, "name": "ci", "status": "queued", "created_at": "2026-12-28T08:45:00Z"},
+                    ]
+                if repo.endswith("/sov-control"):
+                    raise RuntimeError("boom")
+                return [{"id": 201, "name": "ci", "status": "queued", "created_at": "2026-12-28T08:50:00Z"}]
+
+            info, alerts = wd.check_queued_ci_runs(alert_cfg_path=cfg, now=now, fetch_runs_fn=fake_fetch)
+            self.assertEqual(info["max_minutes"], 30)
+            self.assertEqual(info["repos_checked"], 3)
+            self.assertEqual([r["run_id"] for r in info["stale_runs"]], [101])
+            self.assertEqual(info["errors"], {"sovereignworks/sov-control": "RuntimeError"})
+            codes = {a["code"]: a["sev"] for a in alerts}
+            self.assertEqual(codes, {
+                "ci_run_queued_too_long:sov-agile": "SEV2",
+                "ci_queue_check_failed": "SEV2",
+            })
 
 
 if __name__ == "__main__":

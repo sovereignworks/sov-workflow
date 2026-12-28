@@ -21,6 +21,17 @@ ALERT_CFG = Path("/etc/sovworks/alert_config.json")
 ALERT_STATE = Path("/var/lib/sovworks/watchdog_alert_state.json")
 AGILE_MCP_URL = "http://127.0.0.1:18780/mcp"
 AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_neon")
+GITHUB_TOKEN_FILE = Path("/etc/sovworks/github_token_neon")
+DEFAULT_CI_QUEUE_MAX_MINUTES = 30
+DEFAULT_CI_QUEUE_REPOS = (
+    "sovereignworks/sov-agile",
+    "sovereignworks/sov-agent",
+    "sovereignworks/sov-control",
+    "sovereignworks/sov-qa",
+    "sovereignworks/sov-shell",
+    "sovereignworks/sov-templates",
+    "sovereignworks/sov-workflow",
+)
 EXAM_LATEST = Path("/var/lib/sovworks/exam-reports/latest.json")
 BACKUP_META = Path("/var/backups/sovworks/latest.json")
 DRILL_META = Path("/var/backups/sovworks/last_restore_drill.json")
@@ -169,6 +180,82 @@ def _check_uat_smoke() -> tuple[dict, list[dict]]:
     ok = bool(s.get("ok"))
     alerts = [] if ok else [{"sev": "SEV1", "code": "uat_smoke_red", "detail": f"{s.get('passed')}/{s.get('total')} passed"}]
     return {"ok": ok, "passed": s.get("passed"), "total": s.get("total"), "checked_at": s.get("checked_at")}, alerts
+
+
+def _load_ci_queue_cfg(alert_cfg_path: Path) -> tuple[int, list[str]]:
+    max_min = DEFAULT_CI_QUEUE_MAX_MINUTES
+    repos = list(DEFAULT_CI_QUEUE_REPOS)
+    if not alert_cfg_path.is_file():
+        return max_min, repos
+    try:
+        cfg = json.loads(alert_cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg.get("ci_queue_max_minutes"), int) and 1 <= cfg["ci_queue_max_minutes"] <= 1440:
+            max_min = int(cfg["ci_queue_max_minutes"])
+        raw_repos = cfg.get("ci_queue_repos")
+        if isinstance(raw_repos, list) and all(isinstance(r, str) and "/" in r for r in raw_repos):
+            repos = [str(r) for r in raw_repos]
+    except Exception:
+        pass
+    return max_min, repos
+
+
+def _fetch_queued_runs_gh(repo: str, token_file: Path = GITHUB_TOKEN_FILE) -> list[dict[str, Any]]:
+    url = f"https://api.github.com/repos/{repo}/actions/runs?status=queued&per_page=20"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "sov-ops-watchdog"}
+    if token_file.is_file():
+        tok = token_file.read_text(encoding="utf-8").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    runs = data.get("workflow_runs")
+    return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+
+
+def check_queued_ci_runs(
+    *,
+    alert_cfg_path: Path = ALERT_CFG,
+    token_file: Path = GITHUB_TOKEN_FILE,
+    now: datetime | None = None,
+    fetch_runs_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Alert SEV2 when any GitHub Actions run stays queued past ci_queue_max_minutes (default 30)."""
+    max_min, repos = _load_ci_queue_cfg(alert_cfg_path)
+    cur_now = now or datetime.now(UTC)
+    fetcher = fetch_runs_fn or (lambda r: _fetch_queued_runs_gh(r, token_file))
+    stale: list[dict[str, Any]] = []
+    errors: dict[str, str] = {}
+    alerts: list[dict[str, Any]] = []
+    for repo in repos:
+        try:
+            runs = fetcher(repo)
+        except Exception as exc:
+            err = type(exc).__name__
+            errors[repo] = err
+            print(f"sov-ops-watchdog ci_queue error repo={repo} err={err}", file=sys.stderr)
+            continue
+        repo_stale: list[dict[str, Any]] = []
+        for run in runs:
+            if str(run.get("status") or "") != "queued":
+                continue
+            ts = str(run.get("created_at") or "")
+            if not ts:
+                continue
+            age_min = round((cur_now - datetime.fromisoformat(ts.replace("Z", "+00:00"))).total_seconds() / 60.0, 1)
+            if age_min >= max_min:
+                item = {"repo": repo, "run_id": run.get("id"), "name": run.get("name"), "age_minutes": age_min}
+                repo_stale.append(item)
+                stale.append(item)
+        if repo_stale:
+            oldest = max(repo_stale, key=lambda x: x["age_minutes"])
+            short = repo.split("/")[-1]
+            detail = f"{len(repo_stale)} queued >= {max_min}m (oldest run={oldest['run_id']} age={oldest['age_minutes']}m)"
+            alerts.append({"sev": "SEV2", "code": f"ci_run_queued_too_long:{short}", "detail": detail})
+    if errors:
+        detail = ",".join(f"{r.split('/')[-1]}:{e}" for r, e in sorted(errors.items()))[:160]
+        alerts.append({"sev": "SEV2", "code": "ci_queue_check_failed", "detail": detail})
+    return {"max_minutes": max_min, "repos_checked": len(repos), "stale_runs": stale, "errors": errors}, alerts
 
 
 def check_latest_exam(exam_latest: Path = EXAM_LATEST) -> tuple[dict, list[dict]]:
@@ -326,7 +413,8 @@ def main() -> int:
         agile, a4 = _check_agile_progress()
         smoke, a5 = _check_uat_smoke()
         exam, a6 = check_latest_exam()
-        alerts = a1 + a2 + a3 + a4 + a5 + a6
+        ci_queue, a7 = check_queued_ci_runs()
+        alerts = a1 + a2 + a3 + a4 + a5 + a6 + a7
         has_sev1 = any(a["sev"] == "SEV1" for a in alerts)
         report: dict[str, Any] = {
             "checked_at": datetime.now(UTC).isoformat(),
@@ -340,6 +428,7 @@ def main() -> int:
             "agile": agile,
             "uat_smoke": smoke,
             "exam": exam,
+            "ci_queue": ci_queue,
         }
         notify_res, new_alerts = dispatch_notifications(report)
         report["new_alert_count"] = len(new_alerts)
