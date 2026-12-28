@@ -391,6 +391,44 @@ class SovExamTests(unittest.TestCase):
                     "answer": json.dumps({"findings": []}),
                 }
 
+            # Ordered fallback chain: codex refused -> agy refused -> muse succeeds.
+            chain_seen: list[str] = []
+
+            def chain_call(_url, _tok, payload, **_kw):
+                client = str(payload["select"].get("client") or "")
+                chain_seen.append(client)
+                if "Stage 2" not in str(payload.get("prompt") or ""):
+                    return {"id": "c1", "state": "done", "lane_key": "codex/openai-sub/gpt-6.3-astra", "family": "openai", "answer": json.dumps({"findings": []})}
+                if client in ("codex", "agy"):
+                    return {"id": f"r-{client}", "state": "failed", "lane_key": f"{client}/x", "family": client, "error": "This content was flagged for possible cybersecurity risk."}
+                return {"id": "ok-muse", "state": "done", "lane_key": "muse/muse-sub/muse-wonder-1.0", "family": "meta", "answer": json.dumps({"pocs": []})}
+
+            rep_chain = run_exam(
+                select={"client": "codex", "model": "gpt-6.3-astra"},
+                stage2_fallback_select=[{"client": "agy", "model": "gemini-4-neon-high"}, {"client": "muse", "model": "muse-wonder-1.0"}],
+                repos=["demo-repo"], mode="full", token="tok", repos_root=fake_root,
+                call_fn=chain_call, sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(rep_chain["status"], "ok")
+            self.assertTrue(rep_chain["stage2_fallback_used"])
+            self.assertEqual(rep_chain["stage2_executed_by"], "muse/muse-sub/muse-wonder-1.0")
+            self.assertEqual(chain_seen, ["codex", "codex", "agy", "muse"])
+
+            # All providers refuse -> incomplete (never ok).
+            rep_all_refused = run_exam(
+                select={"client": "codex", "model": "gpt-6.3-astra"},
+                stage2_fallback_select=[{"client": "agy", "model": "gemini-4-neon-high"}, {"client": "muse", "model": "muse-wonder-1.0"}],
+                repos=["demo-repo"], mode="full", token="tok", repos_root=fake_root,
+                call_fn=lambda _u, _t, p, **_kw: (
+                    {"id": "c1", "state": "done", "lane_key": "codex/x", "family": "openai", "answer": json.dumps({"findings": []})}
+                    if "Stage 2" not in str(p.get("prompt") or "")
+                    else {"id": "rf", "state": "failed", "lane_key": "x/y", "family": "x", "error": "This content was flagged for possible cybersecurity risk."}
+                ),
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(rep_all_refused["status"], "incomplete")
+            self.assertTrue(any("stage 2 not done: refused by provider" in e for e in rep_all_refused["errors"]))
+
             rep_fb = run_exam(
                 select={"client": "codex", "model": "gpt-6.3-astra"},
                 stage2_fallback_select={"client": "claude", "model": "claude-opus-5-5"},
