@@ -214,6 +214,101 @@ class TestLlmRetry(unittest.TestCase):
             self.assertEqual(pol.max_transient_retries, 5)
             self.assertAlmostEqual(pol.backoff_base_s, 0.25)
 
+    def test_http_error_stops_on_401_and_quota_429_without_leaking_body(self) -> None:
+        import io
+        import urllib.error
+        from email.message import Message
+
+        pol = RetryPolicy(max_format_retries=1, max_transient_retries=2, backoff_base_s=0.0)
+
+        # 1. HTTPError 401 with body -> fatal_error in 1 attempt, raw body NOT in error/attempts/logs
+        attempts_401 = 0
+
+        def _err_401(_p: str, _k: str) -> dict[str, Any]:
+            nonlocal attempts_401
+            attempts_401 += 1
+            raise urllib.error.HTTPError("http://127.0.0.1/v1/calls", 401, "Invalid credentials", Message(), io.BytesIO(b"secret-401-body"))
+
+        with self.assertLogs("sov_workflow.llm_retry", level="WARNING") as cm_401:
+            r401 = call_llm_with_retry("p", invoke=_err_401, policy=pol, sleep_fn=lambda _s: None)
+        self.assertFalse(r401.ok)
+        self.assertEqual(r401.status, "fatal_error")
+        self.assertEqual(attempts_401, 1)
+        self.assertNotIn("secret-401-body", r401.error)
+        self.assertNotIn("secret-401-body", json.dumps(r401.attempts))
+        self.assertNotIn("secret-401-body", "\n".join(cm_401.output))
+
+        # 2. HTTPError 401 with unreadable body (fp=None) -> still fatal_error in 1 attempt
+        attempts_401_nofp = 0
+
+        def _err_401_nofp(_p: str, _k: str) -> dict[str, Any]:
+            nonlocal attempts_401_nofp
+            attempts_401_nofp += 1
+            raise urllib.error.HTTPError("http://127.0.0.1/v1/calls", 401, "Unauthorized", Message(), None)
+
+        r401_nofp = call_llm_with_retry("p", invoke=_err_401_nofp, policy=pol, sleep_fn=lambda _s: None)
+        self.assertEqual(r401_nofp.status, "fatal_error")
+        self.assertEqual(attempts_401_nofp, 1)
+
+        # 3. HTTPError 429 with quota exceeded body -> fatal_error in 1 attempt, raw body kept out of logs/error
+        attempts_q429 = 0
+
+        def _err_q429(_p: str, _k: str) -> dict[str, Any]:
+            nonlocal attempts_q429
+            attempts_q429 += 1
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1/v1/calls",
+                429,
+                "Too Many Requests",
+                Message(),
+                io.BytesIO(b'{"error":"quota exceeded","secret":"sk-do-not-log"}'),
+            )
+
+        with self.assertLogs("sov_workflow.llm_retry", level="WARNING") as cm_q429:
+            rq = call_llm_with_retry("p", invoke=_err_q429, policy=pol, sleep_fn=lambda _s: None)
+        self.assertEqual(rq.status, "fatal_error")
+        self.assertEqual(attempts_q429, 1)
+        self.assertNotIn("sk-do-not-log", rq.error)
+        self.assertNotIn("sk-do-not-log", json.dumps(rq.attempts))
+        self.assertNotIn("sk-do-not-log", "\n".join(cm_q429.output))
+
+        # 4. Ordinary transient HTTPError 429 -> still retries within bounds
+        attempts_t429 = 0
+
+        def _err_t429(_p: str, _k: str) -> dict[str, Any]:
+            nonlocal attempts_t429
+            attempts_t429 += 1
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1/v1/calls",
+                429,
+                "Too Many Requests",
+                Message(),
+                io.BytesIO(b'{"error":"rate limit"}'),
+            )
+
+        rt = call_llm_with_retry("p", invoke=_err_t429, policy=pol, sleep_fn=lambda _s: None)
+        self.assertEqual(rt.status, "transient_exhausted")
+        self.assertEqual(attempts_t429, 3)
+
+    def test_fatal_markers_normalize_separators_with_429_precedence(self) -> None:
+        for phrase in (
+            "quota exhausted",
+            "quota_exhausted",
+            "quota-exhausted",
+            "budget exceeded",
+            "budget_exceeded",
+            "budget-exceeded",
+            "quota exceeded",
+            "quota_exceeded",
+            "quota-exceeded",
+        ):
+            self.assertEqual(
+                classify_llm_error(http_status=429, error_text=phrase),
+                "fatal_no_retry",
+                msg=f"Expected fatal_no_retry for 429 + {phrase!r}",
+            )
+        self.assertEqual(classify_llm_error(http_status=429, error_text="rate limit"), "transient")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -73,6 +74,30 @@ _TRANSIENT_MARKERS = (
 )
 _TRANSIENT_HTTP = frozenset({429, 502, 503, 504})
 _FATAL_HTTP = frozenset({401, 403})
+_SEP_RE = re.compile(r"[_-]+")
+_HTTP_ERROR_CLASSIFY_MAX_BYTES = 4096
+
+
+def _normalize_error_text(text: str) -> str:
+    return _SEP_RE.sub(" ", (text or "").strip().lower())
+
+
+_NORMALIZED_FATAL_MARKERS = tuple(_normalize_error_text(m) for m in _FATAL_MARKERS)
+
+
+def _safe_http_error_detail(exc: urllib.error.HTTPError, max_bytes: int = _HTTP_ERROR_CLASSIFY_MAX_BYTES) -> str:
+    """Read bounded reason/body strictly for error classification; never expose raw bodies in logs or hints."""
+    reason = str(getattr(exc, "reason", "") or "").strip()
+    body = ""
+    try:
+        raw = exc.read(max_bytes)
+        if isinstance(raw, (bytes, bytearray)):
+            body = raw.decode("utf-8", errors="replace")
+        elif isinstance(raw, str):
+            body = raw[:max_bytes]
+    except Exception:  # noqa: BLE001
+        body = ""
+    return f"{reason} {body}"[:max_bytes].strip()
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -160,9 +185,14 @@ def classify_llm_error(
     st = (state or "").strip().lower()
     err = (error_text or "").strip().lower()
     combined = f"{st} {err}"
+    norm_combined = _normalize_error_text(combined)
     if st == "in_doubt" or "in_doubt" in err:
         return "in_doubt"
-    if http_status in _FATAL_HTTP or any(m in combined for m in _FATAL_MARKERS):
+    if (
+        http_status in _FATAL_HTTP
+        or any(m in combined for m in _FATAL_MARKERS)
+        or any(m in norm_combined for m in _NORMALIZED_FATAL_MARKERS)
+    ):
         return "fatal_no_retry"
     if http_status in _TRANSIENT_HTTP or st in ("poll_error", "network_error") or any(m in combined for m in _TRANSIENT_MARKERS):
         return "transient"
@@ -244,8 +274,18 @@ def call_llm_with_retry(
     idem_key = f"{prefix}:f0"
 
     while True:
+        classify_detail = ""
         try:
             resp = invoke(prompt, idem_key)
+        except urllib.error.HTTPError as exc:
+            code = getattr(exc, "code", None)
+            status_code = code if type(code) is int else None
+            classify_detail = _safe_http_error_detail(exc)
+            resp = {
+                "state": "error",
+                "http_status": status_code,
+                "error": f"http_{status_code}" if status_code is not None else "http_error",
+            }
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             resp = {"state": "network_error", "error": f"{type(exc).__name__}: {exc}"}
         except Exception as exc:  # noqa: BLE001
@@ -258,7 +298,11 @@ def call_llm_with_retry(
         err_text = str(resp.get("error") or "")
         http_status = resp.get("http_status") if type(resp.get("http_status")) is int else None
         answer = str(resp.get("answer") or "")
-        err_kind = classify_llm_error(state=state, error_text=err_text, http_status=http_status)
+        err_kind = classify_llm_error(
+            state=state,
+            error_text=f"{err_text} {classify_detail}" if classify_detail else err_text,
+            http_status=http_status,
+        )
 
         if state == "in_doubt" or err_kind == "in_doubt":
             outcome, resolved = _resolve_in_doubt(lookup_in_doubt, idem_key, call_id)
