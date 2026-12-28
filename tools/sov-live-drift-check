@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Read-only nightly file-by-file SHA-256 drift checker: live deployments vs mirror origin/main.
+
+Never modifies any deployed file or git mirror. Reports exact modified/missing/extra paths
+and sends a JSON-RPC /mcp Agile alert when un-allowlisted drift is detected.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+MIRROR_ROOT = Path("/var/lib/sovworks/mirrors")
+AGILE_MCP_URL = "http://127.0.0.1:18780/mcp"
+AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
+ALERT_RECIPIENTS = ("neon", "hq")
+SKIP_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "venv", ".venv", ".git"})
+SKIP_SUFFIXES = (".pyc", ".pyo")
+
+DEFAULT_TARGETS: list[dict[str, Any]] = [
+    {"name": "sov-workflow", "kind": "dir", "repo": "sov-workflow", "live_path": "/opt/sovworks/sov-workflow/current"},
+    {"name": "sov-qa", "kind": "dir", "repo": "sov-qa", "live_path": "/opt/sovworks/sov-qa/current"},
+    {"name": "sov-agent", "kind": "dir", "repo": "sov-agent", "live_path": "/opt/sovworks/sov-agent/current"},
+    {"name": "sov-agile", "kind": "dir", "repo": "sov-agile", "live_path": "/opt/sovworks/sov-agile/current"},
+    {"name": "sov-control", "kind": "dir", "repo": "sov-control", "live_path": "/opt/sovworks/sov-control/current"},
+    {"name": "sov-templates", "kind": "dir", "repo": "sov-templates", "live_path": "/opt/sovworks/sov-templates/current"},
+    {"name": "sov-shell-uat", "kind": "dir", "repo": "sov-shell", "live_path": "/opt/sovworks/uat/current/sov-shell"},
+    {"name": "sbin:sov-ops-watchdog", "kind": "file", "repo": "sov-workflow", "repo_path": "tools/sov-ops-watchdog", "live_path": "/usr/local/sbin/sov-ops-watchdog"},
+    {"name": "sbin:sov-weekly-exam", "kind": "file", "repo": "sov-workflow", "repo_path": "tools/sov-weekly-exam", "live_path": "/usr/local/sbin/sov-weekly-exam"},
+    {"name": "sbin:sov-mirror-sync", "kind": "file", "repo": "sov-qa", "repo_path": "tools/sov-mirror-sync", "live_path": "/usr/local/sbin/sov-mirror-sync"},
+    # These three host auth scripts live in /usr/local/sbin and are intentionally tracked as drift
+    # (repo_file_missing on main) until sov-agent#105 merges deploy/auth/* onto main.
+    {"name": "sbin:sov-claude-oauth-renew", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-claude-oauth-renew", "live_path": "/usr/local/sbin/sov-claude-oauth-renew"},
+    {"name": "sbin:sov-codex-oauth-renew", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-codex-oauth-renew", "live_path": "/usr/local/sbin/sov-codex-oauth-renew"},
+    {"name": "sbin:sov-vendor-auth-alarm", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-vendor-auth-alarm", "live_path": "/usr/local/sbin/sov-vendor-auth-alarm"},
+]
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_ref(mirror_dir: Path, ref: str = "refs/heads/main") -> str:
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    r = subprocess.run([*g, "rev-parse", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True, check=False)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    raise RuntimeError(f"cannot_resolve_ref:{mirror_dir}:{ref}")
+
+
+def _is_skipped_rel(rel: str) -> bool:
+    parts = rel.split("/")
+    return any(p in SKIP_DIR_NAMES for p in parts[:-1]) or parts[-1].endswith(SKIP_SUFFIXES)
+
+
+def _sha256_symlink_target(target: str) -> str:
+    return _sha256_bytes(b"symlink\0" + target.encode("utf-8", errors="surrogateescape"))
+
+
+def _repo_file_hashes(mirror_dir: Path, sha: str) -> dict[str, str]:
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    listing = subprocess.check_output([*g, "ls-tree", "-r", "-z", sha])
+    entries: list[tuple[str, str, str]] = []
+    for rec in listing.split(b"\0"):
+        if not rec:
+            continue
+        meta, raw_path = rec.split(b"\t", 1)
+        mode, obj_type, oid = meta.decode("ascii").split(" ", 2)
+        if obj_type != "blob" or mode not in ("100644", "100755", "120000"):
+            continue
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        if _is_skipped_rel(rel):
+            continue
+        entries.append((mode, oid, rel))
+    hashes: dict[str, str] = {}
+    if not entries:
+        return hashes
+    batch_in = "".join(f"{oid}\n" for _, oid, _ in entries).encode("ascii")
+    proc = subprocess.run([*g, "cat-file", "--batch"], input=batch_in, capture_output=True, check=True)
+    buf = proc.stdout
+    pos = 0
+    for mode, _oid, rel in entries:
+        nl = buf.index(b"\n", pos)
+        header = buf[pos:nl].decode("ascii").split(" ")
+        size = int(header[2])
+        start = nl + 1
+        data = buf[start : start + size]
+        pos = start + size + 1
+        if mode == "120000":
+            hashes[rel] = _sha256_symlink_target(data.decode("utf-8", errors="surrogateescape"))
+        else:
+            hashes[rel] = _sha256_bytes(data)
+    return hashes
+
+
+def _repo_single_file_hash(mirror_dir: Path, sha: str, repo_path: str) -> str | None:
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    r = subprocess.run([*g, "show", f"{sha}:{repo_path}"], capture_output=True, check=False)
+    if r.returncode != 0:
+        return None
+    return _sha256_bytes(r.stdout)
+
+
+def _live_dir_hashes(live_dir: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(live_dir, onerror=_on_walk_error):
+        base = Path(dirpath)
+        real_dirs: list[str] = []
+        for name in sorted(dirnames):
+            dp = base / name
+            if dp.is_symlink():
+                rel = dp.relative_to(live_dir).as_posix()
+                if not _is_skipped_rel(rel):
+                    hashes[rel] = _sha256_symlink_target(os.readlink(dp))
+            elif name not in SKIP_DIR_NAMES:
+                real_dirs.append(name)
+        dirnames[:] = real_dirs
+        for name in sorted(filenames):
+            fp = base / name
+            rel = fp.relative_to(live_dir).as_posix()
+            if _is_skipped_rel(rel):
+                continue
+            if fp.is_symlink():
+                hashes[rel] = _sha256_symlink_target(os.readlink(fp))
+            elif fp.is_file():
+                hashes[rel] = _sha256_file(fp)
+    return hashes
+
+
+def check_target(
+    target: dict[str, Any],
+    *,
+    mirror_root: Path = MIRROR_ROOT,
+    max_sample_paths: int = 12,
+) -> dict[str, Any]:
+    """Compare one live directory or single file against its mirror main branch SHA-256 by SHA-256."""
+    name = str(target["name"])
+    repo = str(target["repo"])
+    live_path = Path(str(target["live_path"]))
+    mirror_dir = Path(str(target.get("mirror_dir") or (mirror_root / f"{repo}.git")))
+    if not mirror_dir.is_dir():
+        return {"name": name, "repo": repo, "ok": False, "error": f"mirror_missing:{mirror_dir}"}
+    if not live_path.exists():
+        return {"name": name, "repo": repo, "ok": False, "error": f"live_missing:{live_path}"}
+    sha = _git_ref(mirror_dir)
+    if target.get("kind") == "file":
+        repo_path = str(target["repo_path"])
+        exp = _repo_single_file_hash(mirror_dir, sha, repo_path)
+        if exp is None:
+            return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "error": f"repo_file_missing:{repo_path}"}
+        act = _sha256_file(live_path)
+        if exp == act:
+            return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": True, "modified": [], "missing": [], "extra": []}
+        return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "modified": [repo_path], "missing": [], "extra": []}
+
+    exp_map = _repo_file_hashes(mirror_dir, sha)
+    act_map = _live_dir_hashes(live_path)
+    modified = sorted(p for p in (exp_map.keys() & act_map.keys()) if exp_map[p] != act_map[p])
+    missing = sorted(exp_map.keys() - act_map.keys())
+    extra = sorted(act_map.keys() - exp_map.keys())
+    ok = not (modified or missing or extra)
+    cap = max(1, int(max_sample_paths))
+    return {
+        "name": name,
+        "repo": repo,
+        "main_sha": sha[:12],
+        "ok": ok,
+        "modified_count": len(modified),
+        "missing_count": len(missing),
+        "extra_count": len(extra),
+        "modified": modified[:cap],
+        "missing": missing[:cap],
+        "extra": extra[:cap],
+    }
+
+
+def _send_alert(findings: list[dict[str, Any]], checked_at: str) -> str:
+    if not AGILE_TOKEN_FILE.is_file():
+        return "agile:no_token"
+    tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if not tok:
+        return "agile:empty_token"
+    lines = []
+    for f in findings:
+        if f.get("error"):
+            lines.append(f"- `{f['name']}` ({f['repo']}): {f['error']}")
+        else:
+            lines.append(
+                f"- `{f['name']}` ({f['repo']} @ `{f.get('main_sha')}`): "
+                f"modified={f.get('modified_count', len(f.get('modified', [])))} "
+                f"missing={f.get('missing_count', len(f.get('missing', [])))} "
+                f"extra={f.get('extra_count', len(f.get('extra', [])))}"
+            )
+    body = f"LIVE != MAIN drift detected at {checked_at} ({len(findings)} target(s)):\n" + "\n".join(lines)
+    topic = f"LIVE != MAIN drift ({len(findings)}): {findings[0]['name']}"[:120]
+    results = []
+    for rcpt in ALERT_RECIPIENTS:
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "post_handoff", "arguments": {"recipient": rcpt, "topic": topic, "body": body, "ref_id": "live-drift"}},
+        }
+        req = urllib.request.Request(
+            AGILE_MCP_URL,
+            data=json.dumps(rpc).encode("utf-8"),
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                status = getattr(resp, "status", 200)
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            res = parsed.get("result") if isinstance(parsed, dict) else None
+            if not (200 <= status < 300) or not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or parsed.get("id") != 1 or parsed.get("error") or not isinstance(res, dict) or res.get("isError"):
+                results.append(f"agile_err:{rcpt}:BadEnvelope")
+                continue
+            results.append(f"agile:{rcpt}")
+        except Exception as exc:
+            results.append(f"agile_err:{rcpt}:{type(exc).__name__}")
+    return ",".join(results)
+
+
+def run_drift_check(
+    targets: list[dict[str, Any]] | None = None,
+    *,
+    mirror_root: Path = MIRROR_ROOT,
+    allow_pending: dict[str, str] | None = None,
+    max_sample_paths: int = 12,
+    notify: bool = False,
+) -> dict[str, Any]:
+    """Run drift checks across all targets, separating un-allowlisted drift from documented pending deploys."""
+    allow = allow_pending or {}
+    checked_at = datetime.now(UTC).isoformat()
+    results: list[dict[str, Any]] = []
+    unallowed_drift: list[dict[str, Any]] = []
+    pending_drift: list[dict[str, Any]] = []
+    for tgt in targets if targets is not None else DEFAULT_TARGETS:
+        try:
+            res = check_target(tgt, mirror_root=mirror_root, max_sample_paths=max_sample_paths)
+        except Exception as exc:
+            res = {"name": str(tgt.get("name")), "repo": str(tgt.get("repo")), "ok": False, "error": f"{type(exc).__name__}:{exc}"}
+        if not res["ok"]:
+            reason = allow.get(res["name"]) if not res.get("error") else None
+            if reason:
+                res["allow_pending_reason"] = reason
+                pending_drift.append(res)
+            else:
+                unallowed_drift.append(res)
+        results.append(res)
+    notify_result = _send_alert(unallowed_drift, checked_at) if (notify and unallowed_drift) else "noop"
+    return {
+        "checked_at": checked_at,
+        "ok": not unallowed_drift,
+        "target_count": len(results),
+        "drift_count": len(unallowed_drift),
+        "pending_count": len(pending_drift),
+        "notify_result": notify_result,
+        "results": results,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, default=Path("/etc/sovworks/live_drift_targets.json"))
+    parser.add_argument("--notify", action="store_true")
+    parser.add_argument("--max-sample-paths", type=int, default=12)
+    args = parser.parse_args(argv)
+    try:
+        targets = None
+        allow_pending: dict[str, str] = {}
+        if args.config.is_file():
+            cfg = json.loads(args.config.read_text(encoding="utf-8"))
+            if isinstance(cfg.get("targets"), list):
+                targets = cfg["targets"]
+            if isinstance(cfg.get("allow_pending"), dict):
+                allow_pending = {str(k): str(v) for k, v in cfg["allow_pending"].items()}
+        report = run_drift_check(targets, allow_pending=allow_pending, max_sample_paths=args.max_sample_paths, notify=args.notify)
+        print(json.dumps(report, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"sov-live-drift-check error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
