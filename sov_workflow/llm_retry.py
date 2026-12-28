@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,10 +34,18 @@ _FATAL_MARKERS = (
     "safety policy",
     "flagged for possible",
     "budget_exceeded",
+    "budget limit",
     "quota_exhausted",
+    "quota_exceeded",
+    "quota exceeded",
+    "exceeded your current quota",
     "insufficient_quota",
+    "usage limit",
     "spending limit",
+    "spend limit",
     "credit balance",
+    "out of credits",
+    "billing",
     "auth_failed",
     "oauth",
     "token revoked",
@@ -56,6 +65,8 @@ _TRANSIENT_MARKERS = (
     "connection refused",
     "broken pipe",
     "poll_error",
+    "network_error",
+    "name resolution",
     "bad gateway",
     "service unavailable",
     "gateway timeout",
@@ -153,7 +164,7 @@ def classify_llm_error(
         return "in_doubt"
     if http_status in _FATAL_HTTP or any(m in combined for m in _FATAL_MARKERS):
         return "fatal_no_retry"
-    if http_status in _TRANSIENT_HTTP or st == "poll_error" or any(m in combined for m in _TRANSIENT_MARKERS):
+    if http_status in _TRANSIENT_HTTP or st in ("poll_error", "network_error") or any(m in combined for m in _TRANSIENT_MARKERS):
         return "transient"
     return "unknown_fatal"
 
@@ -216,7 +227,7 @@ def call_llm_with_retry(
     invoke: Callable[[str, str], dict[str, Any]],
     validator: Callable[[dict[str, Any]], list[str]] | None = None,
     lookup_in_doubt: Callable[[str, str], dict[str, Any] | None] | None = None,
-    idempotency_prefix: str = "llm",
+    idempotency_prefix: str | None = None,
     policy: RetryPolicy | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> LlmCallResult:
@@ -225,15 +236,18 @@ def call_llm_with_retry(
     max_fmt = max(0, int(pol.max_format_retries))
     max_tr = max(0, int(pol.max_transient_retries))
     backoff = max(0.0, float(pol.backoff_base_s))
+    prefix = (idempotency_prefix or "").strip() or f"llm-{uuid.uuid4().hex[:16]}"
     attempts: list[dict[str, Any]] = []
     format_tries = 0
     transient_tries = 0
     prompt = base_prompt
-    idem_key = f"{idempotency_prefix}:f0"
+    idem_key = f"{prefix}:f0"
 
     while True:
         try:
             resp = invoke(prompt, idem_key)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            resp = {"state": "network_error", "error": f"{type(exc).__name__}: {exc}"}
         except Exception as exc:  # noqa: BLE001
             resp = {"state": "error", "error": f"{type(exc).__name__}: {exc}"}
         if not isinstance(resp, dict):
@@ -286,7 +300,7 @@ def call_llm_with_retry(
             format_tries += 1
             LOG.warning("llm_retry format_hint retry=%d/%d errors=%s reason=%s", format_tries, max_fmt, val_errors, pol.reason)
             prompt = _build_hint_prompt(base_prompt, val_errors)
-            idem_key = f"{idempotency_prefix}:f{format_tries}"
+            idem_key = f"{prefix}:f{format_tries}"
             continue
 
         LOG.warning("llm_retry exhausted_format_retries=%d/%d status=no_answer errors=%s", format_tries, max_fmt, val_errors)
@@ -333,7 +347,7 @@ def call_broker_json(
     base_prompt: str,
     request_template: dict[str, Any],
     validator: Callable[[dict[str, Any]], list[str]] | None = None,
-    idempotency_prefix: str = "llm",
+    idempotency_prefix: str | None = None,
     policy: RetryPolicy | None = None,
     poll_s: float = 2.0,
     max_wait_s: float = 300.0,

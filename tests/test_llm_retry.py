@@ -34,9 +34,40 @@ class TestLlmRetry(unittest.TestCase):
     def test_error_classification_never_retries_refusal_quota_or_auth(self) -> None:
         self.assertEqual(classify_llm_error(state="failed", error_text="refused by provider (cybersecurity risk)"), "fatal_no_retry")
         self.assertEqual(classify_llm_error(state="failed", error_text="quota_exhausted"), "fatal_no_retry")
+        self.assertEqual(classify_llm_error(state="error", error_text="quota exceeded", http_status=429), "fatal_no_retry")
+        self.assertEqual(classify_llm_error(state="error", error_text="You exceeded your current quota", http_status=429), "fatal_no_retry")
         self.assertEqual(classify_llm_error(state="failed", error_text="OAuth token revoked", http_status=401), "fatal_no_retry")
         self.assertEqual(classify_llm_error(state="error", error_text="unavailable", http_status=503), "transient")
+        self.assertEqual(classify_llm_error(state="network_error", error_text="URLError"), "transient")
         self.assertEqual(classify_llm_error(state="in_doubt", error_text="lost socket"), "in_doubt")
+
+    def test_default_idempotency_keys_unique_per_call_and_dns_urlerror_retried(self) -> None:
+        import socket
+        import urllib.error
+
+        keys_a: list[str] = []
+        keys_b: list[str] = []
+        dns_tries = 0
+
+        def _inv_a(_p: str, k: str) -> dict[str, Any]:
+            nonlocal dns_tries
+            keys_a.append(k)
+            dns_tries += 1
+            if dns_tries == 1:
+                raise urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+            return {"id": "a1", "state": "done", "answer": '{"verdict":"APPROVE","summary":"ok"}'}
+
+        def _inv_b(_p: str, k: str) -> dict[str, Any]:
+            keys_b.append(k)
+            return {"id": "b1", "state": "done", "answer": '{"verdict":"APPROVE","summary":"ok"}'}
+
+        pol = RetryPolicy(max_format_retries=1, max_transient_retries=2, backoff_base_s=0.0)
+        ra = call_llm_with_retry("story A", invoke=_inv_a, validator=_schema_check, policy=pol, sleep_fn=lambda _s: None)
+        rb = call_llm_with_retry("story B", invoke=_inv_b, validator=_schema_check, policy=pol, sleep_fn=lambda _s: None)
+        self.assertTrue(ra.ok and rb.ok)
+        self.assertEqual(len(keys_a), 2)
+        self.assertEqual(keys_a[0], keys_a[1])  # transient retry reuses same key
+        self.assertNotEqual(keys_a[0], keys_b[0])  # independent calls get distinct keys
 
     def test_real_http_transient_retry_then_format_hint_then_valid(self) -> None:
         """Exercise real HTTPServer over loopback: 503 -> 429 -> bad JSON -> schema hint -> valid JSON."""
