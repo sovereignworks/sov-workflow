@@ -159,6 +159,9 @@ class TestDepWake(unittest.TestCase):
             res = mod.evaluate_rules(
                 [
                     None,
+                    {"id": [], "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD},
+                    {"id": "bad-repo-type", "repo": ["a/b"], "pr_number": 1, "expected_head_sha": HEAD_GOOD},
+                    {"id": "bad-body-type", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": ["x"]},
                     {"repo": "sovereignworks/demo"},
                     {"id": "bad-pr", "repo": "sovereignworks/demo", "pr_number": 0, "expected_head_sha": HEAD_GOOD},
                     {"id": "bad-bool", "repo": "sovereignworks/demo", "pr_number": True, "expected_head_sha": HEAD_GOOD},
@@ -175,10 +178,10 @@ class TestDepWake(unittest.TestCase):
                 fetch_pr=lambda _r, _n: pr_ok,
                 fire_action=lambda *_a: (True, "ok"),
             )
-            self.assertEqual(res["rule_count"], 12)
+            self.assertEqual(res["rule_count"], 15)
             self.assertEqual(
                 [r["status"] for r in res["results"]],
-                ["refused_invalid_rule"] * 10 + ["refused_invalid_expected_sha", "fired"],
+                ["refused_invalid_rule"] * 13 + ["refused_invalid_expected_sha", "fired"],
             )
 
             # Preserves exact receipt key for IDs with surrounding whitespace (no re-fire on upgrade)

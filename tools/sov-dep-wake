@@ -147,14 +147,23 @@ def evaluate_rules(
         raw_id = rule.get("id")
         raw_repo = rule.get("repo")
         raw_pr = rule.get("pr_number")
-        rid = str(raw_id) if raw_id is not None else ""
-        repo = str(raw_repo) if raw_repo is not None else ""
-        if type(raw_pr) is not int or raw_pr <= 0 or not rid.strip() or "/" not in repo.strip():
-            results.append({"id": rid.strip() or "<missing>", "status": "refused_invalid_rule"})
+        raw_body = rule.get("body", "")
+        if (
+            not isinstance(raw_id, str)
+            or not isinstance(raw_repo, str)
+            or (raw_body is not None and not isinstance(raw_body, str))
+            or type(raw_pr) is not int
+            or raw_pr <= 0
+            or not raw_id.strip()
+            or "/" not in raw_repo.strip()
+        ):
+            results.append({"id": raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else "<invalid>", "status": "refused_invalid_rule"})
             continue
+        rid = raw_id
+        repo = raw_repo
         pr_num = raw_pr
         try:
-            str(rule.get("body") or "").format(repo=repo, pr_number=pr_num, merge_sha="0" * 40, head_sha="0" * 40)
+            (raw_body or "").format(repo=repo, pr_number=pr_num, merge_sha="0" * 40, head_sha="0" * 40)
         except (KeyError, IndexError, ValueError, AttributeError, TypeError, OverflowError):
             results.append({"id": rid, "status": "refused_invalid_rule", "detail": "invalid_body_template"})
             continue
