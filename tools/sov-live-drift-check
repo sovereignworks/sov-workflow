@@ -57,10 +57,9 @@ def _sha256_file(path: Path) -> str:
 
 def _git_ref(mirror_dir: Path, ref: str = "refs/heads/main") -> str:
     g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
-    for cand in (ref, "HEAD"):
-        r = subprocess.run([*g, "rev-parse", "--verify", f"{cand}^{{commit}}"], capture_output=True, text=True, check=False)
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip()
+    r = subprocess.run([*g, "rev-parse", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True, check=False)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
     raise RuntimeError(f"cannot_resolve_ref:{mirror_dir}:{ref}")
 
 
@@ -214,7 +213,7 @@ def run_drift_check(
     for tgt in targets if targets is not None else DEFAULT_TARGETS:
         res = check_target(tgt, mirror_root=mirror_root, max_sample_paths=max_sample_paths)
         if not res["ok"]:
-            reason = allow.get(res["name"])
+            reason = allow.get(res["name"]) if not res.get("error") else None
             if reason:
                 res["allow_pending_reason"] = reason
                 pending_drift.append(res)

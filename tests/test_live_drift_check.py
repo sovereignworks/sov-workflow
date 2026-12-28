@@ -80,6 +80,67 @@ class TestLiveDriftCheck(unittest.TestCase):
             self.assertEqual(rep_pend["results"][0]["allow_pending_reason"], "waiting #79/#105")
             self.assertFalse(rep_pend["results"][0]["ok"])
 
+            # allow_pending MUST NOT suppress operational errors like missing mirror
+            rep_err = mod.run_drift_check(
+                [{"name": "bad", "kind": "dir", "repo": "missing", "mirror_dir": str(td / "no.git"), "live_path": str(live_dir)}],
+                allow_pending={"bad": "pending"},
+                notify=False,
+            )
+            self.assertFalse(rep_err["ok"])
+            self.assertEqual(rep_err["drift_count"], 1)
+            self.assertEqual(rep_err["pending_count"], 0)
+
+    def test_notify_sends_only_unallowlisted_drift_to_both_recipients(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        mod = _load()
+        seen: list[dict] = []
+
+        class _FakeMCP(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                seen.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}')
+
+            def log_message(self, *_a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _FakeMCP)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td_s:
+                td = Path(td_s)
+                tok = td / "tok"
+                tok.write_text("dummy\n", encoding="utf-8")
+                mod.AGILE_MCP_URL = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                mod.AGILE_TOKEN_FILE = tok
+                _, bare = _init_repo_and_bare(td, {"a.py": "1\n"})
+                live_dir = td / "live"
+                live_dir.mkdir()
+                (live_dir / "a.py").write_text("2\n", encoding="utf-8")
+                targets = [
+                    {"name": "pending_one", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)},
+                    {"name": "real_drift", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)},
+                ]
+                rep = mod.run_drift_check(targets, allow_pending={"pending_one": "waiting"}, notify=True)
+                self.assertEqual(rep["drift_count"], 1)
+                self.assertEqual(rep["pending_count"], 1)
+                self.assertEqual(rep["notify_result"], "agile:neon,agile:hq")
+                self.assertEqual([p["params"]["arguments"]["recipient"] for p in seen], ["neon", "hq"])
+                for p in seen:
+                    body = p["params"]["arguments"]["body"]
+                    self.assertIn("real_drift", body)
+                    self.assertNotIn("pending_one", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
