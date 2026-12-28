@@ -429,6 +429,22 @@ class SovExamTests(unittest.TestCase):
             self.assertEqual(rep_all_refused["status"], "incomplete")
             self.assertTrue(any("stage 2 not done: refused by provider" in e for e in rep_all_refused["errors"]))
 
+            # Live mode with all providers refusing must also return incomplete (not failed).
+            live_seen: list[str] = []
+            rep_live_refused = run_exam(
+                select={"client": "codex", "model": "gpt-6.3-astra"},
+                stage2_fallback_select=[{"client": "agy", "model": "gemini-4-neon-high"}, {"client": "muse", "model": "muse-wonder-1.0"}],
+                repos=["demo-repo"], mode="live", token="tok", repos_root=fake_root,
+                call_fn=lambda _u, _t, p, **_kw: (
+                    live_seen.append(str(p["select"].get("client") or ""))
+                    or {"id": "rf", "state": "failed", "lane_key": "x/y", "family": "x", "error": "This content was flagged for possible cybersecurity risk."}
+                ),
+                sandbox_factory=FakeSandbox,
+            )
+            self.assertEqual(live_seen, ["codex", "agy", "muse"])
+            self.assertEqual(rep_live_refused["status"], "incomplete")
+            self.assertTrue(any("stage 2 not done: refused by provider" in e for e in rep_live_refused["errors"]))
+
             rep_fb = run_exam(
                 select={"client": "codex", "model": "gpt-6.3-astra"},
                 stage2_fallback_select={"client": "claude", "model": "claude-opus-5-5"},
