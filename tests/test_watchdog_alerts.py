@@ -119,6 +119,9 @@ class TestWatchdogAlerts(unittest.TestCase):
         bodies = [
             b'{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}',
             b'{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"denied"}]}}',
+            b'{}',
+            b'{"jsonrpc":"2.0","id":1}',
+            b'{"jsonrpc":"2.0","id":2,"result":{"content":[],"isError":false}}',
             b'not-json',
         ]
         state_idx = {"i": 0}
@@ -149,7 +152,14 @@ class TestWatchdogAlerts(unittest.TestCase):
                 wd.AGILE_TOKEN_FILE = tok
                 alert = {"sev": "SEV2", "code": "exam_incomplete", "detail": "refused"}
                 rep = {"checked_at": "2026-12-28T04:25:00Z", "status": "WARN", "alert_count": 1, "alerts": [alert]}
-                for idx, expected in enumerate(("agile_err:neon:RpcError", "agile_err:neon:ToolError", "agile_err:neon:JSONDecodeError")):
+                for idx, expected in enumerate((
+                    "agile_err:neon:RpcError",
+                    "agile_err:neon:ToolError",
+                    "agile_err:neon:InvalidEnvelope",
+                    "agile_err:neon:MissingResult",
+                    "agile_err:neon:InvalidEnvelope",
+                    "agile_err:neon:JSONDecodeError",
+                )):
                     state_idx["i"] = idx
                     res, _ = wd.dispatch_notifications(rep, state_file=state, alert_cfg_path=no_cfg)
                     self.assertEqual(res, expected)
@@ -172,7 +182,7 @@ class TestWatchdogAlerts(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}')
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}')
 
             def log_message(self, *_a):
                 pass
