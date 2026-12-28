@@ -227,6 +227,39 @@ def _classify_dir_ancestor(
     return kind, live_sha[:12], round(raw_behind_days, 2)
 
 
+def _load_ancestor_hashes(mirror_dir: Path, live_path: Path) -> dict[str, str] | None:
+    live_sha_raw = _detect_live_sha(live_path)
+    if not live_sha_raw:
+        return None
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    rev = subprocess.run([*g, "rev-parse", "--verify", f"{live_sha_raw}^{{commit}}"], capture_output=True, text=True, check=False)
+    if rev.returncode != 0 or not rev.stdout.strip():
+        return None
+    return _repo_file_hashes(mirror_dir, rev.stdout.strip())
+
+
+def _partition_dir_diff(
+    exp_map: dict[str, str],
+    act_map: dict[str, str],
+    live_exp_opt: dict[str, str] | None,
+    ignore: dict[str, str],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    modified = sorted(p for p in (exp_map.keys() & act_map.keys()) if exp_map[p] != act_map[p])
+    raw_missing = sorted(exp_map.keys() - act_map.keys())
+    raw_extra = sorted(act_map.keys() - exp_map.keys())
+    anc_modified = {
+        p for p in raw_extra
+        if live_exp_opt is not None and p in live_exp_opt and live_exp_opt[p] != act_map[p]
+    }
+    missing = [p for p in raw_missing if _matching_ignore_reason(p, ignore) is None]
+    extra = [p for p in raw_extra if p in anc_modified or _matching_ignore_reason(p, ignore) is None]
+    ignored = sorted(
+        [p for p in raw_missing if _matching_ignore_reason(p, ignore) is not None]
+        + [p for p in raw_extra if p not in anc_modified and _matching_ignore_reason(p, ignore) is not None]
+    )
+    return modified, missing, extra, ignored
+
+
 def check_target(
     target: dict[str, Any],
     *,
@@ -259,29 +292,10 @@ def check_target(
         )
         return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "drift_kind": "unknown_live_drift", "modified": [repo_path], "missing": [], "extra": [], "sig_hash": sig_hash}
 
-    live_sha_raw = _detect_live_sha(live_path)
-    live_exp_opt: dict[str, str] | None = None
-    if live_sha_raw:
-        g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
-        rev = subprocess.run([*g, "rev-parse", "--verify", f"{live_sha_raw}^{{commit}}"], capture_output=True, text=True, check=False)
-        if rev.returncode == 0 and rev.stdout.strip():
-            live_exp_opt = _repo_file_hashes(mirror_dir, rev.stdout.strip())
+    live_exp_opt = _load_ancestor_hashes(mirror_dir, live_path)
     exp_map = _repo_file_hashes(mirror_dir, sha)
     act_map = _live_dir_hashes(live_path)
-    # Modified tracked files (vs main OR deployed ancestor) are NEVER silenced by ignore_patterns.
-    modified = sorted(p for p in (exp_map.keys() & act_map.keys()) if exp_map[p] != act_map[p])
-    raw_missing = sorted(exp_map.keys() - act_map.keys())
-    raw_extra = sorted(act_map.keys() - exp_map.keys())
-    anc_modified = {
-        p for p in raw_extra
-        if live_exp_opt is not None and p in live_exp_opt and live_exp_opt[p] != act_map[p]
-    }
-    missing = [p for p in raw_missing if _matching_ignore_reason(p, ignore) is None]
-    extra = [p for p in raw_extra if p in anc_modified or _matching_ignore_reason(p, ignore) is None]
-    ignored = sorted(
-        [p for p in raw_missing if _matching_ignore_reason(p, ignore) is not None]
-        + [p for p in raw_extra if p not in anc_modified and _matching_ignore_reason(p, ignore) is not None]
-    )
+    modified, missing, extra, ignored = _partition_dir_diff(exp_map, act_map, live_exp_opt, ignore)
     ok = not (modified or missing or extra)
     cap = max(1, int(max_sample_paths))
     sig_hash = _sha256_bytes(
