@@ -130,8 +130,9 @@ def _live_dir_hashes(live_dir: Path) -> dict[str, str]:
                 continue
             dp = base / name
             if dp.is_symlink():
-                rel = dp.relative_to(live_dir).as_posix()
-                hashes[rel] = _sha256_symlink_target(os.readlink(dp))
+                if not name.endswith(SKIP_SUFFIXES):
+                    rel = dp.relative_to(live_dir).as_posix()
+                    hashes[rel] = _sha256_symlink_target(os.readlink(dp))
             else:
                 real_dirs.append(name)
         dirnames[:] = real_dirs
