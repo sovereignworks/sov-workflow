@@ -95,8 +95,26 @@ def _post_handoff_mcp(rule: dict[str, Any], merge_sha: str, head_sha: str) -> tu
             status = getattr(resp, "status", 200)
             parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
         res = parsed.get("result") if isinstance(parsed, dict) else None
-        if not (200 <= status < 300) or not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or parsed.get("id") != 1 or parsed.get("error") or not isinstance(res, dict) or res.get("isError"):
+        content = res.get("content") if isinstance(res, dict) else None
+        if (
+            not (200 <= status < 300)
+            or not isinstance(parsed, dict)
+            or parsed.get("jsonrpc") != "2.0"
+            or parsed.get("id") != 1
+            or parsed.get("error")
+            or not isinstance(res, dict)
+            or res.get("isError") is not False
+            or not isinstance(content, list)
+            or not content
+            or not all(isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str) for item in content)
+        ):
             return False, "bad_mcp_envelope"
+        try:
+            body_obj = json.loads(content[0]["text"])
+        except ValueError:
+            return False, "bad_mcp_body_json"
+        if not isinstance(body_obj, dict) or body_obj.get("ok") is not True:
+            return False, "bad_mcp_tool_result"
         return True, "ok"
     except Exception as exc:
         return False, type(exc).__name__
@@ -115,7 +133,6 @@ def evaluate_rules(
     fetcher = fetch_pr or _fetch_pr_gh
     firer = fire_action or _post_handoff_mcp
     results: list[dict[str, Any]] = []
-    dirty = False
 
     for rule in rules:
         rid = str(rule["id"])
@@ -125,7 +142,11 @@ def evaluate_rules(
         if not SHA40_RE.match(expected_head):
             results.append({"id": rid, "status": "refused_invalid_expected_sha"})
             continue
-        pr = fetcher(repo, pr_num)
+        try:
+            pr = fetcher(repo, pr_num)
+        except Exception as exc:
+            results.append({"id": rid, "status": "fetch_error", "detail": type(exc).__name__})
+            continue
         if not isinstance(pr, dict) or pr.get("state") != "closed" or pr.get("merged") is not True:
             results.append({"id": rid, "status": "waiting_not_merged"})
             continue
@@ -144,13 +165,11 @@ def evaluate_rules(
         ok, detail = firer(rule, merge_sha, actual_head)
         if ok:
             fired[fired_key] = {"fired_at": datetime.now(UTC).isoformat(), "head_sha": actual_head, "merge_sha": merge_sha}
-            dirty = True
+            _save_state(state_file, state)
             results.append({"id": rid, "status": "fired", "fired_key": fired_key})
         else:
             results.append({"id": rid, "status": "retry_action_failed", "detail": detail})
 
-    if dirty:
-        _save_state(state_file, state)
     return {"checked_at": datetime.now(UTC).isoformat(), "rule_count": len(rules), "results": results}
 
 
