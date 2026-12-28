@@ -150,6 +150,61 @@ class TestLiveDriftCheck(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_export_ignore_symlinks_tracked_pyc_and_unreadable_dir(self) -> None:
+        import os
+
+        mod = _load()
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            work, bare = _init_repo_and_bare(
+                td,
+                {
+                    "keep.py": "print(1)\n",
+                    "ignored.txt": "must still be checked\n",
+                    ".gitattributes": "ignored.txt export-ignore\n",
+                    "cache.pyc": "tracked-pyc\n",
+                },
+            )
+            (work / "link").symlink_to("target_a")
+            subprocess.run(["git", "-C", str(work), "add", "link"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "add symlink"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "keep.py").write_text("print(1)\n", encoding="utf-8")
+            (live_dir / ".gitattributes").write_text("ignored.txt export-ignore\n", encoding="utf-8")
+            (live_dir / "cache.pyc").write_text("tracked-pyc\n", encoding="utf-8")
+            (live_dir / "link").symlink_to("target_b")
+            # ignored.txt intentionally deleted from LIVE -> MUST be caught as missing!
+            # cache.pyc is skipped on BOTH sides -> MUST NOT report missing!
+            targets = [{"name": "edge", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+            rep = mod.run_drift_check(targets, notify=False)
+            self.assertFalse(rep["ok"])
+            r0 = rep["results"][0]
+            self.assertEqual(r0["missing"], ["ignored.txt"])
+            self.assertEqual(r0["modified"], ["link"])
+
+            # Restore ignored.txt and fix symlink -> clean!
+            (live_dir / "ignored.txt").write_text("must still be checked\n", encoding="utf-8")
+            (live_dir / "link").unlink()
+            (live_dir / "link").symlink_to("target_a")
+            rep_clean = mod.run_drift_check(targets, notify=False)
+            self.assertTrue(rep_clean["ok"])
+
+            # Unreadable live directory MUST fail target check instead of silently skipping (skip if running as root).
+            if os.geteuid() != 0:
+                secret_dir = live_dir / "unreadable"
+                secret_dir.mkdir()
+                (secret_dir / "hidden.txt").write_text("x\n", encoding="utf-8")
+                os.chmod(secret_dir, 0)
+                try:
+                    rep_unr = mod.run_drift_check(targets, notify=False)
+                    self.assertFalse(rep_unr["ok"])
+                    self.assertIn("PermissionError", rep_unr["results"][0]["error"])
+                finally:
+                    os.chmod(secret_dir, 0o700)
+
 
 if __name__ == "__main__":
     unittest.main()
