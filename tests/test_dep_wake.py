@@ -161,9 +161,13 @@ class TestDepWake(unittest.TestCase):
                     None,
                     {"repo": "sovereignworks/demo"},
                     {"id": "bad-pr", "repo": "sovereignworks/demo", "pr_number": 0, "expected_head_sha": HEAD_GOOD},
+                    {"id": "bad-bool", "repo": "sovereignworks/demo", "pr_number": True, "expected_head_sha": HEAD_GOOD},
+                    {"id": "bad-float", "repo": "sovereignworks/demo", "pr_number": 1.9, "expected_head_sha": HEAD_GOOD},
+                    {"id": "bad-inf", "repo": "sovereignworks/demo", "pr_number": float("inf"), "expected_head_sha": HEAD_GOOD},
                     {"id": "bad-tpl", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{missing}"},
                     {"id": "bad-attr", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{repo.missing}"},
                     {"id": "bad-idx", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": HEAD_GOOD, "body": "{pr_number[0]}"},
+                    {"id": "bad-chr", "repo": "sovereignworks/demo", "pr_number": 1114112, "expected_head_sha": HEAD_GOOD, "body": "{pr_number:c}"},
                     {"id": "bad-sha", "repo": "sovereignworks/demo", "pr_number": 1, "expected_head_sha": "short"},
                     {"id": "good-after", "repo": "sovereignworks/demo", "pr_number": 2, "expected_head_sha": HEAD_GOOD, "body": "ok {merge_sha}"},
                 ],
@@ -171,19 +175,10 @@ class TestDepWake(unittest.TestCase):
                 fetch_pr=lambda _r, _n: pr_ok,
                 fire_action=lambda *_a: (True, "ok"),
             )
-            self.assertEqual(res["rule_count"], 8)
+            self.assertEqual(res["rule_count"], 12)
             self.assertEqual(
                 [r["status"] for r in res["results"]],
-                [
-                    "refused_invalid_rule",
-                    "refused_invalid_rule",
-                    "refused_invalid_rule",
-                    "refused_invalid_rule",
-                    "refused_invalid_rule",
-                    "refused_invalid_rule",
-                    "refused_invalid_expected_sha",
-                    "fired",
-                ],
+                ["refused_invalid_rule"] * 10 + ["refused_invalid_expected_sha", "fired"],
             )
 
             # Preserves exact receipt key for IDs with surrounding whitespace (no re-fire on upgrade)

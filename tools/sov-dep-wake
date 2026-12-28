@@ -74,7 +74,7 @@ def _post_handoff_mcp(rule: dict[str, Any], merge_sha: str, head_sha: str) -> tu
         return False, "empty_agile_token"
     try:
         body = str(rule.get("body") or "").format(repo=rule["repo"], pr_number=rule["pr_number"], merge_sha=merge_sha, head_sha=head_sha)
-    except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError, OverflowError):
         return False, "invalid_body_template"
     rpc = {
         "jsonrpc": "2.0",
@@ -146,19 +146,16 @@ def evaluate_rules(
             continue
         raw_id = rule.get("id")
         raw_repo = rule.get("repo")
+        raw_pr = rule.get("pr_number")
         rid = str(raw_id) if raw_id is not None else ""
         repo = str(raw_repo) if raw_repo is not None else ""
-        try:
-            pr_num = int(rule["pr_number"])
-        except (KeyError, TypeError, ValueError):
+        if type(raw_pr) is not int or raw_pr <= 0 or not rid.strip() or "/" not in repo.strip():
             results.append({"id": rid.strip() or "<missing>", "status": "refused_invalid_rule"})
             continue
-        if not rid.strip() or "/" not in repo.strip() or pr_num <= 0:
-            results.append({"id": rid.strip() or "<missing>", "status": "refused_invalid_rule"})
-            continue
+        pr_num = raw_pr
         try:
             str(rule.get("body") or "").format(repo=repo, pr_number=pr_num, merge_sha="0" * 40, head_sha="0" * 40)
-        except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError, OverflowError):
             results.append({"id": rid, "status": "refused_invalid_rule", "detail": "invalid_body_template"})
             continue
         expected_head = str(rule.get("expected_head_sha") or "").strip().lower()
