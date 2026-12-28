@@ -167,6 +167,12 @@ def step_author_story(
         extra.update({"execution_mode": ctx.execution_mode, "decision_brief": decision_brief})
     if ctx.author_call_timeout_s is not None and _supports_kw(ctx.author_fn, "call_timeout_s"):
         extra["call_timeout_s"] = int(ctx.author_call_timeout_s)
+    wf_id = str(getattr(DBOS, "workflow_id", None) or "").strip()
+    step_id = str(getattr(DBOS, "step_id", None) or "").strip()
+    if wf_id and _supports_kw(ctx.author_fn, "operation_id"):
+        extra["operation_id"] = wf_id
+        if _supports_kw(ctx.author_fn, "step_id"):
+            extra["step_id"] = step_id or f"author:{story.get('id') or ''}"
     return dict(
         ctx.author_fn(
             story, repo_slug=ctx.repo_slug, mirror_dir=ctx.mirror_dir, push_url=ctx.push_url,
