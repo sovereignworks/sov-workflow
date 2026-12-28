@@ -428,6 +428,85 @@ class TestLiveDriftCheck(unittest.TestCase):
             self.assertTrue(r_b["results"][0]["truncated"])
             self.assertNotEqual(sig_b, sig_c)
 
+    def test_content_hash_in_signature_and_per_recipient_dedup(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            _, bare = _init_repo_and_bare(td, {"app.py": "base\n"})
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "app.py").write_text("v1-tampered\n", encoding="utf-8")
+            targets = [
+                {"name": "svc", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)},
+                {"name": "f:app", "kind": "file", "repo": "demo", "mirror_dir": str(bare), "repo_path": "app.py", "live_path": str(live_dir / "app.py")},
+            ]
+            r1 = mod.run_drift_check(targets, notify=False)
+            sig1 = mod._signature_for(r1["results"])
+            (live_dir / "app.py").write_text("v2-tampered-again\n", encoding="utf-8")
+            r2 = mod.run_drift_check(targets, notify=False)
+            sig2 = mod._signature_for(r2["results"])
+            self.assertNotEqual(sig1, sig2)
+
+            # Per-recipient delivery state: neon succeeds, hq fails -> Run 2 retries ONLY hq!
+            seen: list[tuple[str, str]] = []
+            fail_hq = True
+
+            class _FakeMCP(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or "0")
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    rcpt = payload["params"]["arguments"]["recipient"]
+                    topic = payload["params"]["arguments"]["topic"]
+                    seen.append((rcpt, topic))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    if rcpt == "hq" and fail_hq:
+                        self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":true}}')
+                    else:
+                        self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}')
+
+                def log_message(self, *_a):
+                    pass
+
+            srv = HTTPServer(("127.0.0.1", 0), _FakeMCP)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                tok = td / "tok"
+                tok.write_text("dummy\n", encoding="utf-8")
+                mod.AGILE_MCP_URL = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                mod.AGILE_TOKEN_FILE = tok
+                state_file = td / "state.json"
+
+                mod.run_drift_check(targets[:1], state_file=state_file, notify=True)
+                self.assertEqual([r for r, _ in seen], ["neon", "hq"])
+                seen.clear()
+
+                # Run 2: hq still failing -> MUST NOT re-send to neon!
+                mod.run_drift_check(targets[:1], state_file=state_file, notify=True)
+                self.assertEqual([r for r, _ in seen], ["hq"])
+                seen.clear()
+
+                # Run 3: hq recovers -> hq gets alert once, neon gets nothing.
+                fail_hq = False
+                mod.run_drift_check(targets[:1], state_file=state_file, notify=True)
+                self.assertEqual([r for r, _ in seen], ["hq"])
+                seen.clear()
+
+                # Run 4: drift clears -> BOTH get cleared notice once.
+                (live_dir / "app.py").write_text("base\n", encoding="utf-8")
+                mod.run_drift_check(targets[:1], state_file=state_file, notify=True)
+                self.assertEqual([r for r, _ in seen], ["neon", "hq"])
+                self.assertTrue(all("cleared" in tp.lower() for _, tp in seen))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

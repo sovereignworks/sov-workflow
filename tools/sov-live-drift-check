@@ -249,7 +249,10 @@ def check_target(
         act = _sha256_file(live_path)
         if exp == act:
             return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": True, "modified": [], "missing": [], "extra": []}
-        return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "drift_kind": "unknown_live_drift", "modified": [repo_path], "missing": [], "extra": []}
+        sig_hash = _sha256_bytes(
+            json.dumps({"modified": {repo_path: act}, "missing": [], "extra": {}}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "drift_kind": "unknown_live_drift", "modified": [repo_path], "missing": [], "extra": [], "sig_hash": sig_hash}
 
     exp_map = _repo_file_hashes(mirror_dir, sha)
     act_map = _live_dir_hashes(live_path)
@@ -263,7 +266,15 @@ def check_target(
     ok = not (modified or missing or extra)
     cap = max(1, int(max_sample_paths))
     sig_hash = _sha256_bytes(
-        json.dumps({"modified": modified, "missing": missing, "extra": extra}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            {
+                "modified": {p: act_map[p] for p in modified},
+                "missing": missing,
+                "extra": {p: act_map[p] for p in extra},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
     )
     out: dict[str, Any] = {
         "name": name,
@@ -291,14 +302,15 @@ def check_target(
     return out
 
 
-def _post_agile_handoff(topic: str, body: str, ref_id: str) -> str:
+def _post_agile_handoff(topic: str, body: str, ref_id: str, recipients: tuple[str, ...] | None = None) -> str:
     if not AGILE_TOKEN_FILE.is_file():
         return "agile:no_token"
     tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
     if not tok:
         return "agile:empty_token"
+    targets = recipients if recipients is not None else ALERT_RECIPIENTS
     results = []
-    for rcpt in ALERT_RECIPIENTS:
+    for rcpt in targets:
         rpc = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -346,16 +358,18 @@ def _format_finding_lines(findings: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def _send_alert(findings: list[dict[str, Any]], checked_at: str) -> str:
+def _send_alert(findings: list[dict[str, Any]], checked_at: str, recipients: tuple[str, ...] | None = None) -> str:
     body = f"LIVE != MAIN unknown drift detected at {checked_at} ({len(findings)} target(s)):\n" + "\n".join(_format_finding_lines(findings))
     topic = f"LIVE != MAIN drift ({len(findings)}): {findings[0]['name']}"
-    return _post_agile_handoff(topic, body, "live-drift")
+    return _post_agile_handoff(topic, body, "live-drift", recipients=recipients)
 
 
-def _send_stale_list(findings: list[dict[str, Any]], checked_at: str, stale_rollout_days: int) -> str:
+def _send_stale_list(
+    findings: list[dict[str, Any]], checked_at: str, stale_rollout_days: int, recipients: tuple[str, ...] | None = None,
+) -> str:
     body = f"Late rollouts (merged > {stale_rollout_days}d ago, live is a verified main ancestor) at {checked_at} ({len(findings)} target(s)):\n" + "\n".join(_format_finding_lines(findings))
     topic = f"Late rollouts (>{stale_rollout_days}d) ({len(findings)}): {findings[0]['name']}"
-    return _post_agile_handoff(topic, body, "live-drift-stale")
+    return _post_agile_handoff(topic, body, "live-drift-stale", recipients=recipients)
 
 
 def _signature_for(findings: list[dict[str, Any]]) -> str:
@@ -386,16 +400,27 @@ def _signature_for(findings: list[dict[str, Any]]) -> str:
     return _sha256_bytes(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
-def _load_state(state_file: Path | None) -> dict[str, str]:
+def _coerce_sig_map(raw: dict[str, Any], map_key: str, legacy_key: str) -> dict[str, str]:
+    existing = raw.get(map_key)
+    if isinstance(existing, dict):
+        return {str(k): str(v or "") for k, v in existing.items()}
+    legacy = str(raw.get(legacy_key) or "")
+    return {r: legacy for r in ALERT_RECIPIENTS} if legacy else {}
+
+
+def _load_state(state_file: Path | None) -> dict[str, Any]:
     if state_file is None or not state_file.exists():
-        return {"alarm_sig": "", "stale_sig": ""}
+        return {"alarm_sigs": {}, "stale_sigs": {}}
     raw = json.loads(state_file.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("drift_state_must_be_dict")
-    return {"alarm_sig": str(raw.get("alarm_sig") or ""), "stale_sig": str(raw.get("stale_sig") or "")}
+    return {
+        "alarm_sigs": _coerce_sig_map(raw, "alarm_sigs", "alarm_sig"),
+        "stale_sigs": _coerce_sig_map(raw, "stale_sigs", "stale_sig"),
+    }
 
 
-def _save_state(state_file: Path | None, state: dict[str, str]) -> None:
+def _save_state(state_file: Path | None, state: dict[str, Any]) -> None:
     if state_file is None:
         return
     state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -404,35 +429,61 @@ def _save_state(state_file: Path | None, state: dict[str, str]) -> None:
     os.replace(tmp, state_file)
 
 
+def _send_channel_per_recipient(
+    *,
+    label: str,
+    sig: str,
+    sig_map: dict[str, str],
+    send_fn: Any,
+) -> list[str]:
+    pending = tuple(r for r in ALERT_RECIPIENTS if sig_map.get(r, "") != sig)
+    if not pending:
+        return []
+    res = send_fn(pending)
+    ok_rcpts = {tok.split(":", 1)[1] for tok in res.split(",") if tok.startswith("agile:")}
+    for r in pending:
+        if r in ok_rcpts:
+            sig_map[r] = sig
+    return [f"{label}:{res}"]
+
+
 def _dispatch_dedup_notifications(
     *,
     alarm_findings: list[dict[str, Any]],
     stale_findings: list[dict[str, Any]],
-    prev_state: dict[str, str],
+    prev_state: dict[str, Any],
     checked_at: str,
     stale_rollout_days: int,
     state_file: Path | None,
 ) -> str:
     alarm_sig = _signature_for(alarm_findings)
     stale_sig = _signature_for(stale_findings)
+    next_state = {"alarm_sigs": dict(prev_state["alarm_sigs"]), "stale_sigs": dict(prev_state["stale_sigs"])}
     parts: list[str] = []
-    next_state = dict(prev_state)
-    if alarm_sig != prev_state["alarm_sig"]:
-        if alarm_findings:
-            res = _send_alert(alarm_findings, checked_at)
-        else:
-            res = _post_agile_handoff("LIVE != MAIN drift cleared", f"All unknown live drift cleared at {checked_at}.", "live-drift")
-        parts.append(f"alarm:{res}")
-        if "agile_err:" not in res and "no_token" not in res and "empty_token" not in res:
-            next_state["alarm_sig"] = alarm_sig
-    if stale_sig != prev_state["stale_sig"]:
-        if stale_findings:
-            res = _send_stale_list(stale_findings, checked_at, stale_rollout_days)
-        else:
-            res = _post_agile_handoff(f"Late rollouts (>{stale_rollout_days}d) cleared", f"All late rollouts cleared at {checked_at}.", "live-drift-stale")
-        parts.append(f"stale:{res}")
-        if "agile_err:" not in res and "no_token" not in res and "empty_token" not in res:
-            next_state["stale_sig"] = stale_sig
+    parts.extend(
+        _send_channel_per_recipient(
+            label="alarm",
+            sig=alarm_sig,
+            sig_map=next_state["alarm_sigs"],
+            send_fn=(
+                (lambda rcpts: _send_alert(alarm_findings, checked_at, recipients=rcpts))
+                if alarm_findings
+                else (lambda rcpts: _post_agile_handoff("LIVE != MAIN drift cleared", f"All unknown live drift cleared at {checked_at}.", "live-drift", recipients=rcpts))
+            ),
+        )
+    )
+    parts.extend(
+        _send_channel_per_recipient(
+            label="stale",
+            sig=stale_sig,
+            sig_map=next_state["stale_sigs"],
+            send_fn=(
+                (lambda rcpts: _send_stale_list(stale_findings, checked_at, stale_rollout_days, recipients=rcpts))
+                if stale_findings
+                else (lambda rcpts: _post_agile_handoff(f"Late rollouts (>{stale_rollout_days}d) cleared", f"All late rollouts cleared at {checked_at}.", "live-drift-stale", recipients=rcpts))
+            ),
+        )
+    )
     _save_state(state_file, next_state)
     return ";".join(parts) if parts else "unchanged"
 
