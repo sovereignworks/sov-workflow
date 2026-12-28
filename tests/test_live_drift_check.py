@@ -253,6 +253,45 @@ class TestLiveDriftCheck(unittest.TestCase):
             self.assertEqual(r0["extra"], ["extra_dirlink"])
             self.assertEqual(r0["missing"], [])
 
+    def test_ignore_patterns_require_reason_and_keep_ignored_count(self) -> None:
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            _, bare = _init_repo_and_bare(td, {"app.py": "print(1)\n", "tests/test_app.py": "assert True\n"})
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "app.py").write_text("print(1)\n", encoding="utf-8")
+            (live_dir / "SOURCE_SHA").write_text("deadbeef\n", encoding="utf-8")
+            (live_dir / "provenance.json").write_text("{}\n", encoding="utf-8")
+            targets = [{"name": "svc", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+
+            # Empty reason MUST fail closed (never silently allow unreasoned ignores).
+            with self.assertRaises(ValueError):
+                mod.run_drift_check(targets, ignore_patterns={"SOURCE_SHA": "   "}, notify=False)
+
+            rep = mod.run_drift_check(
+                targets,
+                ignore_patterns={"SOURCE_SHA": "deploy stamp", "provenance.json": "deploy stamp", "tests/*": "tests not deployed"},
+                notify=False,
+            )
+            self.assertTrue(rep["ok"], rep)
+            r0 = rep["results"][0]
+            self.assertEqual(r0["ignored_count"], 3)
+            self.assertEqual(r0["modified_count"], 0)
+            self.assertEqual(r0["missing_count"], 0)
+            self.assertEqual(r0["extra_count"], 0)
+
+            # A modified tracked file MUST NOT be hidden by ignore_patterns.
+            (live_dir / "app.py").write_text("print(2)\n", encoding="utf-8")
+            rep_mod = mod.run_drift_check(
+                targets,
+                ignore_patterns={"app.py": "should not hide modified tracked file"},
+                notify=False,
+            )
+            self.assertFalse(rep_mod["ok"])
+            self.assertEqual(rep_mod["results"][0]["modified"], ["app.py"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
