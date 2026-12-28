@@ -166,8 +166,11 @@ class TestLiveDriftCheck(unittest.TestCase):
                 },
             )
             (work / "link").symlink_to("target_a")
-            subprocess.run(["git", "-C", str(work), "add", "link"], check=True)
-            subprocess.run(["git", "-C", str(work), "commit", "-m", "add symlink"], check=True, capture_output=True)
+            (work / "realdir").mkdir()
+            (work / "realdir" / "inside.txt").write_text("hi\n", encoding="utf-8")
+            (work / "dirlink").symlink_to("realdir")
+            subprocess.run(["git", "-C", str(work), "add", "link", "realdir", "dirlink"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "add symlinks"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
 
             live_dir = td / "live"
@@ -176,19 +179,27 @@ class TestLiveDriftCheck(unittest.TestCase):
             (live_dir / ".gitattributes").write_text("ignored.txt export-ignore\n", encoding="utf-8")
             (live_dir / "cache.pyc").write_text("tracked-pyc\n", encoding="utf-8")
             (live_dir / "link").symlink_to("target_b")
+            (live_dir / "realdir").mkdir()
+            (live_dir / "realdir" / "inside.txt").write_text("hi\n", encoding="utf-8")
+            (live_dir / "dirlink").symlink_to("realdir")
+            (live_dir / "extra_dirlink").symlink_to("realdir")
             # ignored.txt intentionally deleted from LIVE -> MUST be caught as missing!
             # cache.pyc is skipped on BOTH sides -> MUST NOT report missing!
+            # dirlink -> realdir matches tracked symlink -> MUST NOT report missing!
+            # extra_dirlink -> realdir is extra -> MUST be caught as extra!
             targets = [{"name": "edge", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
             rep = mod.run_drift_check(targets, notify=False)
             self.assertFalse(rep["ok"])
             r0 = rep["results"][0]
             self.assertEqual(r0["missing"], ["ignored.txt"])
             self.assertEqual(r0["modified"], ["link"])
+            self.assertEqual(r0["extra"], ["extra_dirlink"])
 
-            # Restore ignored.txt and fix symlink -> clean!
+            # Restore ignored.txt, fix symlink, remove extra_dirlink -> clean!
             (live_dir / "ignored.txt").write_text("must still be checked\n", encoding="utf-8")
             (live_dir / "link").unlink()
             (live_dir / "link").symlink_to("target_a")
+            (live_dir / "extra_dirlink").unlink()
             rep_clean = mod.run_drift_check(targets, notify=False)
             self.assertTrue(rep_clean["ok"])
 
@@ -204,6 +215,39 @@ class TestLiveDriftCheck(unittest.TestCase):
                     self.assertIn("PermissionError", rep_unr["results"][0]["error"])
                 finally:
                     os.chmod(secret_dir, 0o700)
+
+    def test_directory_symlinks_tracked_modified_and_extra(self) -> None:
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            work, bare = _init_repo_and_bare(td, {"real_a/file.txt": "a\n", "real_b/file.txt": "b\n"})
+            (work / "dirlink").symlink_to("real_a")
+            subprocess.run(["git", "-C", str(work), "add", "dirlink"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "add dir symlink"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / "live"
+            (live_dir / "real_a").mkdir(parents=True)
+            (live_dir / "real_b").mkdir(parents=True)
+            (live_dir / "real_a" / "file.txt").write_text("a\n", encoding="utf-8")
+            (live_dir / "real_b" / "file.txt").write_text("b\n", encoding="utf-8")
+            (live_dir / "dirlink").symlink_to("real_a")
+
+            targets = [{"name": "dirsym", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+            # 1. Matching tracked symlink to an existing directory -> clean (not missing).
+            rep_ok = mod.run_drift_check(targets, notify=False)
+            self.assertTrue(rep_ok["ok"], rep_ok)
+
+            # 2. Extra symlink to an existing directory + repointed tracked dir symlink -> both caught.
+            (live_dir / "dirlink").unlink()
+            (live_dir / "dirlink").symlink_to("real_b")
+            (live_dir / "extra_dirlink").symlink_to("real_a")
+            rep_bad = mod.run_drift_check(targets, notify=False)
+            self.assertFalse(rep_bad["ok"])
+            r0 = rep_bad["results"][0]
+            self.assertEqual(r0["modified"], ["dirlink"])
+            self.assertEqual(r0["extra"], ["extra_dirlink"])
+            self.assertEqual(r0["missing"], [])
 
 
 if __name__ == "__main__":

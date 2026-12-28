@@ -123,8 +123,18 @@ def _live_dir_hashes(live_dir: Path) -> dict[str, str]:
         raise exc
 
     for dirpath, dirnames, filenames in os.walk(live_dir, onerror=_on_walk_error):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIR_NAMES)
         base = Path(dirpath)
+        real_dirs: list[str] = []
+        for name in sorted(dirnames):
+            if name in SKIP_DIR_NAMES:
+                continue
+            dp = base / name
+            if dp.is_symlink():
+                rel = dp.relative_to(live_dir).as_posix()
+                hashes[rel] = _sha256_symlink_target(os.readlink(dp))
+            else:
+                real_dirs.append(name)
+        dirnames[:] = real_dirs
         for name in sorted(filenames):
             if name.endswith(SKIP_SUFFIXES):
                 continue
