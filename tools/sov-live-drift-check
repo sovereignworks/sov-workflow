@@ -293,7 +293,7 @@ def check_target(
         if exp == act:
             return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": True, "modified": [], "missing": [], "extra": []}
         sig_hash = _sha256_bytes(
-            json.dumps({"modified": {repo_path: act}, "missing": [], "extra": {}}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            json.dumps({"modified": {repo_path: {"actual": act, "expected": exp}}, "missing": {}, "extra": {}}, sort_keys=True, separators=(",", ":")).encode("utf-8")
         )
         return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "drift_kind": "unknown_live_drift", "modified": [repo_path], "missing": [], "extra": [], "sig_hash": sig_hash}
 
@@ -306,8 +306,8 @@ def check_target(
     sig_hash = _sha256_bytes(
         json.dumps(
             {
-                "modified": {p: act_map[p] for p in modified},
-                "missing": missing,
+                "modified": {p: {"actual": act_map[p], "expected": exp_map[p]} for p in modified},
+                "missing": {p: exp_map[p] for p in missing},
                 "extra": {p: act_map[p] for p in extra},
             },
             sort_keys=True,
