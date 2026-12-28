@@ -387,6 +387,47 @@ class TestLiveDriftCheck(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_first_parent_merge_age_and_untruncated_signature(self) -> None:
+        import os
+        import time
+
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            work, bare = _init_repo_and_bare(td, {"app.py": "v1\n"})
+            live_base_sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+
+            # Create a 14-day-old feature commit, then merge it into main TODAY with --no-ff.
+            subprocess.run(["git", "-C", str(work), "checkout", "-b", "old-feat"], check=True, capture_output=True)
+            old_ts = str(int(time.time()) - 14 * 86400)
+            old_env = {**os.environ, "GIT_AUTHOR_DATE": old_ts, "GIT_COMMITTER_DATE": old_ts}
+            (work / "feat.py").write_text("old feat\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "feat.py"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "old feat"], check=True, env=old_env, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "checkout", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "merge", "--no-ff", "--no-edit", "old-feat"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "app.py").write_text("v1\n", encoding="utf-8")
+            (live_dir / "SOURCE_SHA").write_text(f"{live_base_sha}\n", encoding="utf-8")
+            targets = [{"name": "recent_merge", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+            rep = mod.run_drift_check(targets, ignore_patterns={"SOURCE_SHA": "deploy stamp"}, stale_rollout_days=7, notify=False)
+            self.assertEqual(rep["results"][0]["drift_kind"], "recent_rollout_pending", rep["results"][0])
+            self.assertLess(rep["results"][0]["oldest_unreleased_days"], 1.0)
+
+            # Truncated report samples MUST NOT collapse distinct drift states into the same dedup signature.
+            (live_dir / "a.txt").write_text("x\n", encoding="utf-8")
+            (live_dir / "b.txt").write_text("x\n", encoding="utf-8")
+            r_b = mod.run_drift_check(targets, max_sample_paths=1, notify=False)
+            sig_b = mod._signature_for(r_b["results"])
+            (live_dir / "b.txt").rename(live_dir / "c.txt")
+            r_c = mod.run_drift_check(targets, max_sample_paths=1, notify=False)
+            sig_c = mod._signature_for(r_c["results"])
+            self.assertTrue(r_b["results"][0]["truncated"])
+            self.assertNotEqual(sig_b, sig_c)
+
 
 if __name__ == "__main__":
     unittest.main()

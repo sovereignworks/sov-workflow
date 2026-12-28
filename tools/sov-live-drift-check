@@ -212,7 +212,7 @@ def _classify_dir_ancestor(
     unignored_extra = [p for p in (act_map.keys() - live_exp.keys()) if _matching_ignore_reason(p, ignore) is None]
     if unignored_missing or unignored_extra:
         return "unknown_live_drift", live_sha[:12], None
-    log = subprocess.run([*g, "log", "--reverse", "--format=%ct", f"{live_sha}..{main_sha}"], capture_output=True, text=True, check=False)
+    log = subprocess.run([*g, "log", "--first-parent", "--reverse", "--format=%ct", f"{live_sha}..{main_sha}"], capture_output=True, text=True, check=False)
     lines = [ln.strip() for ln in log.stdout.splitlines() if ln.strip()]
     if log.returncode != 0 or not lines:
         return "unknown_live_drift", live_sha[:12], None
@@ -262,6 +262,9 @@ def check_target(
     ignored = sorted([p for p in raw_missing if _matching_ignore_reason(p, ignore) is not None] + [p for p in raw_extra if _matching_ignore_reason(p, ignore) is not None])
     ok = not (modified or missing or extra)
     cap = max(1, int(max_sample_paths))
+    sig_hash = _sha256_bytes(
+        json.dumps({"modified": modified, "missing": missing, "extra": extra}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
     out: dict[str, Any] = {
         "name": name,
         "repo": repo,
@@ -275,6 +278,7 @@ def check_target(
         "missing": missing[:cap],
         "extra": extra[:cap],
         "ignored": ignored[:cap],
+        "sig_hash": sig_hash,
         "truncated": len(modified) > cap or len(missing) > cap or len(extra) > cap or len(ignored) > cap,
     }
     if not ok:
@@ -368,9 +372,12 @@ def _signature_for(findings: list[dict[str, Any]]) -> str:
                 "modified_count": f.get("modified_count", len(f.get("modified", []))),
                 "missing_count": f.get("missing_count", len(f.get("missing", []))),
                 "extra_count": f.get("extra_count", len(f.get("extra", []))),
-                "modified": f.get("modified", []),
-                "missing": f.get("missing", []),
-                "extra": f.get("extra", []),
+                "sig_hash": f.get("sig_hash") or _sha256_bytes(
+                    json.dumps(
+                        {"modified": f.get("modified", []), "missing": f.get("missing", []), "extra": f.get("extra", [])},
+                        sort_keys=True, separators=(",", ":"),
+                    ).encode("utf-8")
+                ),
             }
             for f in findings
         ],
