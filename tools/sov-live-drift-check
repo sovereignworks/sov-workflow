@@ -190,6 +190,7 @@ def _classify_dir_ancestor(
     mirror_dir: Path,
     live_path: Path,
     main_sha: str,
+    main_exp_keys: set[str],
     act_map: dict[str, str],
     ignore: dict[str, str],
     stale_rollout_days: int,
@@ -208,8 +209,12 @@ def _classify_dir_ancestor(
     live_exp = _repo_file_hashes(mirror_dir, live_sha)
     if any(live_exp[p] != act_map[p] for p in (live_exp.keys() & act_map.keys())):
         return "unknown_live_drift", live_sha[:12], None
+    extra_vs_live = act_map.keys() - live_exp.keys()
+    # Never treat a live file tracked on main with unexpected bytes as an ignorable ancestor extra.
+    if any(p in main_exp_keys for p in extra_vs_live):
+        return "unknown_live_drift", live_sha[:12], None
     unignored_missing = [p for p in (live_exp.keys() - act_map.keys()) if _matching_ignore_reason(p, ignore) is None]
-    unignored_extra = [p for p in (act_map.keys() - live_exp.keys()) if _matching_ignore_reason(p, ignore) is None]
+    unignored_extra = [p for p in extra_vs_live if _matching_ignore_reason(p, ignore) is None]
     if unignored_missing or unignored_extra:
         return "unknown_live_drift", live_sha[:12], None
     log = subprocess.run([*g, "log", "--first-parent", "--reverse", "--format=%ct", f"{live_sha}..{main_sha}"], capture_output=True, text=True, check=False)
@@ -217,9 +222,9 @@ def _classify_dir_ancestor(
     if log.returncode != 0 or not lines:
         return "unknown_live_drift", live_sha[:12], None
     oldest_merged_ts = int(lines[0])
-    behind_days = round(max(0.0, (datetime.now(UTC).timestamp() - oldest_merged_ts) / 86400.0), 2)
-    kind = "stale_rollout" if behind_days >= stale_rollout_days else "recent_rollout_pending"
-    return kind, live_sha[:12], behind_days
+    raw_behind_days = max(0.0, (datetime.now(UTC).timestamp() - oldest_merged_ts) / 86400.0)
+    kind = "stale_rollout" if raw_behind_days >= stale_rollout_days else "recent_rollout_pending"
+    return kind, live_sha[:12], round(raw_behind_days, 2)
 
 
 def check_target(
@@ -293,7 +298,9 @@ def check_target(
         "truncated": len(modified) > cap or len(missing) > cap or len(extra) > cap or len(ignored) > cap,
     }
     if not ok:
-        drift_kind, live_sha, behind_days = _classify_dir_ancestor(mirror_dir, live_path, sha, act_map, ignore, stale_rollout_days)
+        drift_kind, live_sha, behind_days = _classify_dir_ancestor(
+            mirror_dir, live_path, sha, set(exp_map.keys()), act_map, ignore, stale_rollout_days
+        )
         out["drift_kind"] = drift_kind
         if live_sha:
             out["live_sha"] = live_sha

@@ -507,6 +507,44 @@ class TestLiveDriftCheck(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_ignored_new_main_file_and_exact_threshold_no_early_round(self) -> None:
+        import os
+        import time
+
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            work, bare = _init_repo_and_bare(td, {"base.py": "base\n"})
+            anc_sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+            # Main adds app.py seven days minus 300s ago.
+            almost_seven_days = str(int(time.time()) - (7 * 86400 - 300))
+            env = {**os.environ, "GIT_AUTHOR_DATE": almost_seven_days, "GIT_COMMITTER_DATE": almost_seven_days}
+            (work / "app.py").write_text("tracked\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "app.py"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "add app"], check=True, env=env, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "base.py").write_text("base\n", encoding="utf-8")
+            (live_dir / "SOURCE_SHA").write_text(f"{anc_sha}\n", encoding="utf-8")
+            targets = [{"name": "svc", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+
+            # 7d - 300s MUST stay recent_rollout_pending, NOT rounded up to stale_rollout!
+            r_recent = mod.run_drift_check(targets, ignore_patterns={"SOURCE_SHA": "deploy stamp"}, stale_rollout_days=7, notify=False)
+            self.assertEqual(r_recent["results"][0]["drift_kind"], "recent_rollout_pending", r_recent["results"][0])
+
+            # Live adds unexpected app.py matching an ignore pattern -> MUST be unknown_live_drift (never silenced)!
+            (live_dir / "app.py").write_text("tampered\n", encoding="utf-8")
+            r_tampered = mod.run_drift_check(
+                targets,
+                ignore_patterns={"SOURCE_SHA": "deploy stamp", "app.py": "must not silence tracked main file"},
+                stale_rollout_days=7,
+                notify=False,
+            )
+            self.assertFalse(r_tampered["ok"])
+            self.assertEqual(r_tampered["results"][0]["drift_kind"], "unknown_live_drift", r_tampered["results"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
