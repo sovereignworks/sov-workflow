@@ -126,21 +126,19 @@ def _live_dir_hashes(live_dir: Path) -> dict[str, str]:
         base = Path(dirpath)
         real_dirs: list[str] = []
         for name in sorted(dirnames):
-            if name in SKIP_DIR_NAMES:
-                continue
             dp = base / name
             if dp.is_symlink():
-                if not name.endswith(SKIP_SUFFIXES):
-                    rel = dp.relative_to(live_dir).as_posix()
+                rel = dp.relative_to(live_dir).as_posix()
+                if not _is_skipped_rel(rel):
                     hashes[rel] = _sha256_symlink_target(os.readlink(dp))
-            else:
+            elif name not in SKIP_DIR_NAMES:
                 real_dirs.append(name)
         dirnames[:] = real_dirs
         for name in sorted(filenames):
-            if name.endswith(SKIP_SUFFIXES):
-                continue
             fp = base / name
             rel = fp.relative_to(live_dir).as_posix()
+            if _is_skipped_rel(rel):
+                continue
             if fp.is_symlink():
                 hashes[rel] = _sha256_symlink_target(os.readlink(fp))
             elif fp.is_file():

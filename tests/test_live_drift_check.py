@@ -170,7 +170,8 @@ class TestLiveDriftCheck(unittest.TestCase):
             (work / "realdir" / "inside.txt").write_text("hi\n", encoding="utf-8")
             (work / "dirlink").symlink_to("realdir")
             (work / "dirlink.pyc").symlink_to("realdir")
-            subprocess.run(["git", "-C", str(work), "add", "link", "realdir", "dirlink", "dirlink.pyc"], check=True)
+            (work / "venv").symlink_to("realdir")
+            subprocess.run(["git", "-C", str(work), "add", "link", "realdir", "dirlink", "dirlink.pyc", "venv"], check=True)
             subprocess.run(["git", "-C", str(work), "commit", "-m", "add symlinks"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
 
@@ -184,6 +185,7 @@ class TestLiveDriftCheck(unittest.TestCase):
             (live_dir / "realdir" / "inside.txt").write_text("hi\n", encoding="utf-8")
             (live_dir / "dirlink").symlink_to("realdir")
             (live_dir / "dirlink.pyc").symlink_to("realdir")
+            (live_dir / "venv").symlink_to("realdir")
             (live_dir / "extra_dirlink").symlink_to("realdir")
             # ignored.txt intentionally deleted from LIVE -> MUST be caught as missing!
             # cache.pyc is skipped on BOTH sides -> MUST NOT report missing!
