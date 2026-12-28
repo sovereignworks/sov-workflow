@@ -545,6 +545,40 @@ class TestLiveDriftCheck(unittest.TestCase):
             self.assertFalse(r_tampered["ok"])
             self.assertEqual(r_tampered["results"][0]["drift_kind"], "unknown_live_drift", r_tampered["results"][0])
 
+    def test_ancestor_deleted_file_modified_and_error_sig_ignores_main_sha(self) -> None:
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            work, bare = _init_repo_and_bare(td, {"old.py": "orig\n", "README.md": "v1\n"})
+            anc_sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+            (work / "old.py").unlink()
+            subprocess.run(["git", "-C", str(work), "add", "-u"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "delete old.py"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / anc_sha[:12]
+            live_dir.mkdir()
+            (live_dir / "README.md").write_text("v1\n", encoding="utf-8")
+            (live_dir / "old.py").write_text("MODIFIED\n", encoding="utf-8")
+            rep = mod.run_drift_check(
+                [{"name": "svc", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}],
+                ignore_patterns={"old.py": "optional file"},
+                notify=False,
+            )
+            self.assertFalse(rep["ok"], rep)
+            self.assertEqual(rep["drift_count"], 1)
+            self.assertIn("old.py", rep["results"][0]["extra"])
+
+            # Error rows MUST NOT retrigger solely because main_sha moved on an unrelated README commit.
+            t_err = [{"name": "missing_script", "kind": "file", "repo": "demo", "mirror_dir": str(bare), "repo_path": "nope.sh", "live_path": str(live_dir / "README.md")}]
+            r_before = mod.run_drift_check(t_err, notify=False)
+            (work / "README.md").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "unrelated"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+            r_after = mod.run_drift_check(t_err, notify=False)
+            self.assertEqual(mod._signature_for(r_before["results"]), mod._signature_for(r_after["results"]))
+
 
 if __name__ == "__main__":
     unittest.main()
