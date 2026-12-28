@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Durable, exact-SHA PR-merge dependency auto-wake watcher (Item 2, HQ 536dd4af / 2d8406b3).
+
+Guarantees:
+- Wrong revision never unlocks work: requires exact 40-hex expected_head_sha match.
+- Survives a lost notice: records fired_key ONLY after the wake action succeeds.
+- Survives a repeated notice: durable fired_key prevents firing more than once.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+DEFAULT_CONFIG = Path("/etc/sovworks/dep_wakes.json")
+DEFAULT_STATE = Path("/var/lib/sovworks/dep_wake_state.json")
+DEFAULT_TOKEN_FILE = Path("/etc/sovworks/github_token_neon")
+AGILE_MCP_URL = "http://127.0.0.1:18780/mcp"
+AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
+
+
+def _load_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"fired": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("fired"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"fired": {}}
+
+
+def _save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def _fetch_pr_gh(repo: str, pr_number: int, token_file: Path = DEFAULT_TOKEN_FILE) -> dict[str, Any]:
+    env = dict(os.environ)
+    if token_file.is_file():
+        env["GH_TOKEN"] = token_file.read_text(encoding="utf-8").strip()
+    out = subprocess.check_output(
+        ["gh", "api", f"repos/{repo}/pulls/{int(pr_number)}"],
+        env=env,
+        text=True,
+        timeout=20,
+    )
+    return json.loads(out)
+
+
+def _post_handoff_mcp(rule: dict[str, Any], merge_sha: str, head_sha: str) -> tuple[bool, str]:
+    if not AGILE_TOKEN_FILE.is_file():
+        return False, "no_agile_token"
+    tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if not tok:
+        return False, "empty_agile_token"
+    body = str(rule.get("body") or "").format(repo=rule["repo"], pr_number=rule["pr_number"], merge_sha=merge_sha, head_sha=head_sha)
+    rpc = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "post_handoff",
+            "arguments": {
+                "recipient": str(rule.get("recipient") or "neon"),
+                "topic": str(rule.get("topic") or f"Wake: {rule['repo']}#{rule['pr_number']} merged")[:120],
+                "body": body,
+                "ref_id": f"dep-wake:{rule['id']}"[:64],
+            },
+        },
+    }
+    req = urllib.request.Request(
+        AGILE_MCP_URL,
+        data=json.dumps(rpc).encode("utf-8"),
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status = getattr(resp, "status", 200)
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        res = parsed.get("result") if isinstance(parsed, dict) else None
+        content = res.get("content") if isinstance(res, dict) else None
+        if (
+            not (200 <= status < 300)
+            or not isinstance(parsed, dict)
+            or parsed.get("jsonrpc") != "2.0"
+            or parsed.get("id") != 1
+            or parsed.get("error")
+            or not isinstance(res, dict)
+            or res.get("isError") is not False
+            or not isinstance(content, list)
+            or not content
+            or not all(isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str) for item in content)
+        ):
+            return False, "bad_mcp_envelope"
+        try:
+            body_obj = json.loads(content[0]["text"])
+        except ValueError:
+            return False, "bad_mcp_body_json"
+        if not isinstance(body_obj, dict) or body_obj.get("ok") is not True:
+            return False, "bad_mcp_tool_result"
+        return True, "ok"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+def evaluate_rules(
+    rules: list[dict[str, Any]],
+    *,
+    state_file: Path = DEFAULT_STATE,
+    fetch_pr: Callable[[str, int], dict[str, Any]] | None = None,
+    fire_action: Callable[[dict[str, Any], str, str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    """Evaluate all dependency-wake rules fail-closed and persist exact-SHA fired receipts."""
+    state = _load_state(state_file)
+    fired: dict[str, Any] = state.setdefault("fired", {})
+    fetcher = fetch_pr or _fetch_pr_gh
+    firer = fire_action or _post_handoff_mcp
+    results: list[dict[str, Any]] = []
+
+    for rule in rules:
+        rid = str(rule["id"])
+        repo = str(rule["repo"])
+        pr_num = int(rule["pr_number"])
+        expected_head = str(rule.get("expected_head_sha") or "").strip().lower()
+        if not SHA40_RE.match(expected_head):
+            results.append({"id": rid, "status": "refused_invalid_expected_sha"})
+            continue
+        try:
+            pr = fetcher(repo, pr_num)
+        except Exception as exc:
+            results.append({"id": rid, "status": "fetch_error", "detail": type(exc).__name__})
+            continue
+        if not isinstance(pr, dict) or pr.get("state") != "closed" or pr.get("merged") is not True:
+            results.append({"id": rid, "status": "waiting_not_merged"})
+            continue
+        actual_head = str((pr.get("head") or {}).get("sha") or "").strip().lower()
+        merge_sha = str(pr.get("merge_commit_sha") or "").strip().lower()
+        if not SHA40_RE.match(actual_head) or not SHA40_RE.match(merge_sha):
+            results.append({"id": rid, "status": "refused_missing_merge_or_head_sha"})
+            continue
+        if actual_head != expected_head:
+            results.append({"id": rid, "status": "refused_wrong_head_sha", "expected": expected_head, "actual": actual_head})
+            continue
+        fired_key = f"{rid}:{repo}#{pr_num}:{merge_sha}"
+        if fired_key in fired:
+            results.append({"id": rid, "status": "skipped_already_fired", "fired_key": fired_key})
+            continue
+        ok, detail = firer(rule, merge_sha, actual_head)
+        if ok:
+            fired[fired_key] = {"fired_at": datetime.now(UTC).isoformat(), "head_sha": actual_head, "merge_sha": merge_sha}
+            _save_state(state_file, state)
+            results.append({"id": rid, "status": "fired", "fired_key": fired_key})
+        else:
+            results.append({"id": rid, "status": "retry_action_failed", "detail": detail})
+
+    return {"checked_at": datetime.now(UTC).isoformat(), "rule_count": len(rules), "results": results}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    args = parser.parse_args(argv)
+    try:
+        rules: list[dict[str, Any]] = []
+        if args.config.is_file():
+            cfg = json.loads(args.config.read_text(encoding="utf-8"))
+            if isinstance(cfg.get("rules"), list):
+                rules = [r for r in cfg["rules"] if isinstance(r, dict)]
+        rep = evaluate_rules(rules, state_file=args.state)
+        print(json.dumps(rep, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"sov-dep-wake error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
