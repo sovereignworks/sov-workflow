@@ -37,6 +37,8 @@ DEFAULT_TARGETS: list[dict[str, Any]] = [
     {"name": "sbin:sov-ops-watchdog", "kind": "file", "repo": "sov-workflow", "repo_path": "tools/sov-ops-watchdog", "live_path": "/usr/local/sbin/sov-ops-watchdog"},
     {"name": "sbin:sov-weekly-exam", "kind": "file", "repo": "sov-workflow", "repo_path": "tools/sov-weekly-exam", "live_path": "/usr/local/sbin/sov-weekly-exam"},
     {"name": "sbin:sov-mirror-sync", "kind": "file", "repo": "sov-qa", "repo_path": "tools/sov-mirror-sync", "live_path": "/usr/local/sbin/sov-mirror-sync"},
+    # These three host auth scripts live in /usr/local/sbin and are intentionally tracked as drift
+    # (repo_file_missing on main) until sov-agent#105 merges deploy/auth/* onto main.
     {"name": "sbin:sov-claude-oauth-renew", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-claude-oauth-renew", "live_path": "/usr/local/sbin/sov-claude-oauth-renew"},
     {"name": "sbin:sov-codex-oauth-renew", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-codex-oauth-renew", "live_path": "/usr/local/sbin/sov-codex-oauth-renew"},
     {"name": "sbin:sov-vendor-auth-alarm", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-vendor-auth-alarm", "live_path": "/usr/local/sbin/sov-vendor-auth-alarm"},
@@ -211,7 +213,10 @@ def run_drift_check(
     unallowed_drift: list[dict[str, Any]] = []
     pending_drift: list[dict[str, Any]] = []
     for tgt in targets if targets is not None else DEFAULT_TARGETS:
-        res = check_target(tgt, mirror_root=mirror_root, max_sample_paths=max_sample_paths)
+        try:
+            res = check_target(tgt, mirror_root=mirror_root, max_sample_paths=max_sample_paths)
+        except Exception as exc:
+            res = {"name": str(tgt.get("name")), "repo": str(tgt.get("repo")), "ok": False, "error": f"{type(exc).__name__}:{exc}"}
         if not res["ok"]:
             reason = allow.get(res["name"]) if not res.get("error") else None
             if reason:

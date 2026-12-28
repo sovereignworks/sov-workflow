@@ -80,15 +80,24 @@ class TestLiveDriftCheck(unittest.TestCase):
             self.assertEqual(rep_pend["results"][0]["allow_pending_reason"], "waiting #79/#105")
             self.assertFalse(rep_pend["results"][0]["ok"])
 
-            # allow_pending MUST NOT suppress operational errors like missing mirror
+            # allow_pending MUST NOT suppress operational errors like missing mirror,
+            # and a bad non-git mirror MUST NOT abort checking subsequent targets.
+            bad_dir = td / "not_a_repo"
+            bad_dir.mkdir()
             rep_err = mod.run_drift_check(
-                [{"name": "bad", "kind": "dir", "repo": "missing", "mirror_dir": str(td / "no.git"), "live_path": str(live_dir)}],
-                allow_pending={"bad": "pending"},
+                [
+                    {"name": "bad_missing", "kind": "dir", "repo": "missing", "mirror_dir": str(td / "no.git"), "live_path": str(live_dir)},
+                    {"name": "bad_nongit", "kind": "dir", "repo": "nongit", "mirror_dir": str(bad_dir), "live_path": str(live_dir)},
+                    {"name": "still_checked", "kind": "file", "repo": "demo", "mirror_dir": str(bare), "repo_path": "tools/run", "live_path": str(live_dir / "tools" / "run")},
+                ],
+                allow_pending={"bad_missing": "pending", "bad_nongit": "pending"},
                 notify=False,
             )
             self.assertFalse(rep_err["ok"])
-            self.assertEqual(rep_err["drift_count"], 1)
+            self.assertEqual(rep_err["drift_count"], 3)
             self.assertEqual(rep_err["pending_count"], 0)
+            self.assertIn("cannot_resolve_ref", rep_err["results"][1]["error"])
+            self.assertEqual(rep_err["results"][2]["modified"], ["tools/run"])
 
     def test_notify_sends_only_unallowlisted_drift_to_both_recipients(self) -> None:
         import json
