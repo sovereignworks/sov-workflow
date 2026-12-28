@@ -111,6 +111,106 @@ class TestWatchdogAlerts(unittest.TestCase):
             self.assertEqual(len(n2), 1)
             self.assertEqual(wd.load_prev_alert_keys(state), {"SEV2:exam_incomplete"})
 
+    def test_post_agile_alert_rejects_jsonrpc_and_tool_errors(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        wd = _load_watchdog()
+        bodies = [
+            b'{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}',
+            b'{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"denied"}]}}',
+            b'{}',
+            b'{"jsonrpc":"2.0","id":1}',
+            b'{"jsonrpc":"2.0","id":2,"result":{"content":[],"isError":false}}',
+            b'not-json',
+        ]
+        state_idx = {"i": 0}
+
+        class _ErrMCP(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                self.rfile.read(length)
+                body = bodies[state_idx["i"]]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _ErrMCP)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok = Path(td) / "tok"
+                tok.write_text("dummy-tok\n", encoding="utf-8")
+                state = Path(td) / "state.json"
+                no_cfg = Path(td) / "no_cfg.json"
+                wd.AGILE_MCP_URL = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                wd.AGILE_TOKEN_FILE = tok
+                alert = {"sev": "SEV2", "code": "exam_incomplete", "detail": "refused"}
+                rep = {"checked_at": "2026-12-28T04:25:00Z", "status": "WARN", "alert_count": 1, "alerts": [alert]}
+                for idx, expected in enumerate((
+                    "agile_err:neon:RpcError",
+                    "agile_err:neon:ToolError",
+                    "agile_err:neon:InvalidEnvelope",
+                    "agile_err:neon:MissingResult",
+                    "agile_err:neon:InvalidEnvelope",
+                    "agile_err:neon:JSONDecodeError",
+                )):
+                    state_idx["i"] = idx
+                    res, _ = wd.dispatch_notifications(rep, state_file=state, alert_cfg_path=no_cfg)
+                    self.assertEqual(res, expected)
+                    self.assertEqual(wd.load_prev_alert_keys(state), set())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_post_agile_alert_uses_mcp_jsonrpc_post_handoff(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        wd = _load_watchdog()
+        seen: list[tuple[str, dict]] = []
+
+        class _FakeMCP(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                seen.append((self.path, json.loads(self.rfile.read(length).decode("utf-8"))))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}')
+
+            def log_message(self, *_a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _FakeMCP)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok = Path(td) / "tok"
+                tok.write_text("dummy-tok\n", encoding="utf-8")
+                wd.AGILE_MCP_URL = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                wd.AGILE_TOKEN_FILE = tok
+                res = wd._post_agile_alert(
+                    [{"sev": "SEV2", "code": "exam_incomplete", "detail": "refused"}],
+                    {"checked_at": "2026-12-28T04:25:00Z", "status": "WARN", "alert_count": 1},
+                )
+                self.assertEqual(res, "agile:neon")
+                self.assertEqual(len(seen), 1)
+                path, payload = seen[0]
+                self.assertEqual(path, "/mcp")
+                self.assertEqual(payload["method"], "tools/call")
+                self.assertEqual(payload["params"]["name"], "post_handoff")
+                self.assertEqual(payload["params"]["arguments"]["recipient"], "neon")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
