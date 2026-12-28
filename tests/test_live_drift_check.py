@@ -608,6 +608,41 @@ class TestLiveDriftCheck(unittest.TestCase):
             )
             self.assertEqual(r_match["results"][0]["drift_kind"], "recent_rollout_pending", r_match["results"][0])
 
+    def test_hex_tag_spoof_and_malformed_state_maps_fail_closed(self) -> None:
+        import json
+
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            work, bare = _init_repo_and_bare(td, {"base.py": "v1\n"})
+            anc_sha = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+            # Create a hex-named git tag pointing to ancestor whose hash does NOT start with "deadbeef".
+            subprocess.run(["git", "-C", str(work), "tag", "deadbeef", anc_sha], check=True)
+            (work / "new.py").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "new.py"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "advance"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", "--tags", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "base.py").write_text("v1\n", encoding="utf-8")
+            (live_dir / "SOURCE_SHA").write_text("deadbeef\n", encoding="utf-8")
+            rep = mod.run_drift_check(
+                [{"name": "svc", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}],
+                ignore_patterns={"SOURCE_SHA": "deploy stamp"},
+                notify=False,
+            )
+            self.assertFalse(rep["ok"], rep)
+            self.assertEqual(rep["results"][0]["drift_kind"], "unknown_live_drift", rep["results"][0])
+
+            # Malformed alarm_sigs (list instead of dict) MUST fail closed instead of silently resetting state.
+            state_file = td / "state.json"
+            bad_payload = json.dumps({"alarm_sigs": ["neon", "hq"], "stale_sigs": {}})
+            state_file.write_text(bad_payload, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mod.run_drift_check([], state_file=state_file, notify=True)
+            self.assertEqual(state_file.read_text(encoding="utf-8"), bad_payload)
+
 
 if __name__ == "__main__":
     unittest.main()

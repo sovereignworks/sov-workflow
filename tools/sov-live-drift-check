@@ -202,7 +202,9 @@ def _classify_dir_ancestor(
     rev = subprocess.run([*g, "rev-parse", "--verify", f"{live_sha_raw}^{{commit}}"], capture_output=True, text=True, check=False)
     if rev.returncode != 0 or not rev.stdout.strip():
         return "unknown_live_drift", live_sha_raw, None
-    live_sha = rev.stdout.strip()
+    live_sha = rev.stdout.strip().lower()
+    if not live_sha.startswith(live_sha_raw):
+        return "unknown_live_drift", live_sha_raw, None
     anc = subprocess.run([*g, "merge-base", "--is-ancestor", live_sha, main_sha], capture_output=True, check=False)
     if anc.returncode != 0:
         return "unknown_live_drift", live_sha[:12], None
@@ -235,7 +237,10 @@ def _load_ancestor_hashes(mirror_dir: Path, live_path: Path) -> dict[str, str] |
     rev = subprocess.run([*g, "rev-parse", "--verify", f"{live_sha_raw}^{{commit}}"], capture_output=True, text=True, check=False)
     if rev.returncode != 0 or not rev.stdout.strip():
         return None
-    return _repo_file_hashes(mirror_dir, rev.stdout.strip())
+    resolved = rev.stdout.strip().lower()
+    if not resolved.startswith(live_sha_raw):
+        return None
+    return _repo_file_hashes(mirror_dir, resolved)
 
 
 def _partition_dir_diff(
@@ -435,10 +440,21 @@ def _signature_for(findings: list[dict[str, Any]]) -> str:
 
 
 def _coerce_sig_map(raw: dict[str, Any], map_key: str, legacy_key: str) -> dict[str, str]:
-    existing = raw.get(map_key)
-    if isinstance(existing, dict):
-        return {str(k): str(v or "") for k, v in existing.items()}
-    legacy = str(raw.get(legacy_key) or "")
+    if map_key in raw:
+        existing = raw[map_key]
+        if not isinstance(existing, dict):
+            raise ValueError(f"drift_state_{map_key}_must_be_dict")
+        out: dict[str, str] = {}
+        for k, v in existing.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError(f"drift_state_{map_key}_entry_must_be_str")
+            out[k] = v
+        return out
+    legacy = raw.get(legacy_key)
+    if legacy is None:
+        return {}
+    if not isinstance(legacy, str):
+        raise ValueError(f"drift_state_{legacy_key}_must_be_str")
     return {r: legacy for r in ALERT_RECIPIENTS} if legacy else {}
 
 
