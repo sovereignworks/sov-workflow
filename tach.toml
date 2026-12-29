@@ -6,6 +6,10 @@ path = "sov_workflow.runtime"
 depends_on = []
 
 [[modules]]
+path = "sov_workflow.llm_retry"
+depends_on = []
+
+[[modules]]
 path = "sov_workflow.inspector"
 depends_on = ["sov_workflow.runtime"]
 
