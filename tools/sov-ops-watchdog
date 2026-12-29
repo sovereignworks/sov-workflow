@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Dead-man & no-progress operational watchdog for SovWorks (P0 #2, Helm 7427d470; story 0ecc8cce)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+OUT_JSON = Path("/var/lib/sovworks/uat/site/ops_health.json")
+ALERT_CFG = Path("/etc/sovworks/alert_config.json")
+ALERT_STATE = Path("/var/lib/sovworks/watchdog_alert_state.json")
+AGILE_MCP_URL = "http://127.0.0.1:18780/mcp"
+AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_neon")
+EXAM_LATEST = Path("/var/lib/sovworks/exam-reports/latest.json")
+BACKUP_META = Path("/var/backups/sovworks/latest.json")
+DRILL_META = Path("/var/backups/sovworks/last_restore_drill.json")
+SMOKE_META = Path("/var/lib/sovworks/uat/site/smoke_status.json")
+AGENT_DB = Path("/var/lib/sovworks/agent/ledger.sqlite")
+REQUIRED_TIMERS = (
+    "sovworks-loop@codex.timer",
+    "sovworks-gh-app-refresh.timer",
+    "sovworks-uat-sync.timer",
+    "sovworks-backup.timer",
+    "sovworks-restore-drill.timer",
+)
+
+
+def _age_hours(iso_ts: str) -> float:
+    dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+    return round((datetime.now(UTC) - dt).total_seconds() / 3600.0, 2)
+
+
+def _is_quiet_hours_et() -> bool:
+    hr = datetime.now(ZoneInfo("America/New_York")).hour
+    return hr >= 22 or hr < 7
+
+
+def _alert_key(alert: dict[str, Any]) -> str:
+    return f"{str(alert.get('sev') or '').upper()}:{str(alert.get('code') or '')}"
+
+
+def load_prev_alert_keys(state_file: Path = ALERT_STATE) -> set[str]:
+    if not state_file.is_file():
+        return set()
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        keys = raw.get("active_alert_keys") or []
+        return {str(k) for k in keys if isinstance(k, str)}
+    except Exception:
+        return set()
+
+
+def save_alert_keys(keys: set[str], state_file: Path = ALERT_STATE) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(".tmp")
+    payload = {
+        "updated_at": datetime.now(UTC).isoformat(),
+        "active_alert_keys": sorted(keys),
+    }
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(state_file)
+
+
+def compute_new_alerts(alerts: list[dict[str, Any]], prev_keys: set[str]) -> list[dict[str, Any]]:
+    """Return alerts whose (sev, code) key was not present in the previous run."""
+    return [a for a in alerts if _alert_key(a) not in prev_keys]
+
+
+def _check_timers() -> tuple[dict[str, dict], list[dict]]:
+    import importlib.machinery
+    import importlib.util
+
+    loader = importlib.machinery.SourceFileLoader("sov_timer_health", "/usr/local/sbin/sov-timer-health")
+    spec = importlib.util.spec_from_loader("sov_timer_health", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod.evaluate_timers(mod.collect_live_timers())
+
+
+def _check_backups() -> tuple[dict, list[dict]]:
+    alerts: list[dict] = []
+    info: dict = {"backup_age_h": None, "offhost_status": "missing", "drill_age_d": None, "drill_ok": False}
+    if not BACKUP_META.is_file():
+        alerts.append({"sev": "SEV1", "code": "backup_missing", "detail": "no latest.json"})
+    else:
+        b = json.loads(BACKUP_META.read_text(encoding="utf-8"))
+        age_h = _age_hours(b["created_at"])
+        info["backup_age_h"] = age_h
+        info["offhost_status"] = b.get("offhost_status", "unknown")
+        if age_h > 26.0 or not b.get("ok"):
+            alerts.append({"sev": "SEV1", "code": "backup_stale", "detail": f"age={age_h}h ok={b.get('ok')}"})
+        elif str(info["offhost_status"]).startswith("unconfigured"):
+            alerts.append({"sev": "SEV2", "code": "backup_local_only", "detail": "awaiting Erebor target in /etc/sovworks/backup_remote.conf"})
+    if not DRILL_META.is_file():
+        alerts.append({"sev": "SEV2", "code": "restore_drill_missing", "detail": "no last_restore_drill.json"})
+    else:
+        d = json.loads(DRILL_META.read_text(encoding="utf-8"))
+        age_d = round(_age_hours(d["drilled_at"]) / 24.0, 2)
+        info["drill_age_d"] = age_d
+        info["drill_ok"] = bool(d.get("ok"))
+        if not info["drill_ok"] or age_d > 8.0:
+            alerts.append({"sev": "SEV2", "code": "restore_drill_stale", "detail": f"ok={info['drill_ok']} age={age_d}d"})
+    return info, alerts
+
+
+def _check_agent_stuck() -> tuple[dict, list[dict]]:
+    alerts: list[dict] = []
+    if not AGENT_DB.is_file():
+        return {"in_doubt_over_1h": 0, "oldest_in_doubt_h": 0.0}, alerts
+    con = sqlite3.connect(f"file:{AGENT_DB}?mode=ro", uri=True)
+    cutoff = time.time() - 3600.0
+    row = con.execute(
+        "SELECT COUNT(*), COALESCE(MAX((? - updated_at)/3600.0), 0.0) FROM runs WHERE state='in_doubt' AND updated_at < ?",
+        (time.time(), cutoff),
+    ).fetchone()
+    con.close()
+    cnt, oldest = int(row[0]), round(float(row[1]), 1)
+    if cnt > 0:
+        alerts.append({"sev": "SEV2", "code": "stuck_in_doubt_runs", "detail": f"{cnt} runs in_doubt >1h (oldest {oldest}h)"})
+    return {"in_doubt_over_1h": cnt, "oldest_in_doubt_h": oldest}, alerts
+
+
+def _auto_build_programs() -> list[str]:
+    cf = Path("/etc/sovworks/auto_build_programs.conf")
+    if not cf.is_file():
+        return ["CODEX", "E2E_ECHO"]
+    items = [ln.strip() for ln in cf.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    return [x for x in items if x.replace("_", "").replace("-", "").isalnum()] or ["CODEX", "E2E_ECHO"]
+
+
+def _check_agile_progress() -> tuple[dict, list[dict]]:
+    alerts: list[dict] = []
+    progs = _auto_build_programs()
+    in_clause = ",".join(f"'{x}'" for x in progs)
+    sql = (
+        "SELECT COALESCE(SUM(CASE WHEN status IN ('ready','in_progress') THEN 1 ELSE 0 END),0), "
+        "COALESCE(SUM(CASE WHEN status='in_review' THEN 1 ELSE 0 END),0), "
+        "COALESCE(ROUND(EXTRACT(EPOCH FROM (NOW() - MAX(CASE WHEN status IN ('ready','in_progress','in_review') THEN updated_at END)))/3600.0, 1), 0) "
+        f"FROM stories WHERE program_code IN ({in_clause});"
+    )
+    p = subprocess.run(["sudo", "-u", "postgres", "psql", "-At", "-F", "|", "-d", "sov_agile", "-c", sql], capture_output=True, text=True)
+    if p.returncode != 0:
+        alerts.append({"sev": "SEV1", "code": "agile_db_unreachable", "detail": p.stderr.strip()[:120]})
+        return {"error": True}, alerts
+    active, in_rev, stale_h = p.stdout.strip().split("|")
+    info = {"ready_or_in_progress": int(active), "in_review": int(in_rev), "active_age_h": float(stale_h)}
+    if info["ready_or_in_progress"] > 0 and info["active_age_h"] > 4.0:
+        alerts.append({"sev": "SEV2", "code": "no_progress_ready_work", "detail": f"{active} ready/in_progress untouched for {stale_h}h"})
+    elif info["in_review"] > 0 and info["active_age_h"] > 12.0:
+        alerts.append({"sev": "SEV2", "code": "stale_in_review", "detail": f"{in_rev} stories in_review for {stale_h}h"})
+    return info, alerts
+
+
+def _check_uat_smoke() -> tuple[dict, list[dict]]:
+    if not SMOKE_META.is_file():
+        return {"ok": False}, [{"sev": "SEV1", "code": "uat_smoke_missing", "detail": "no smoke_status.json"}]
+    s = json.loads(SMOKE_META.read_text(encoding="utf-8"))
+    ok = bool(s.get("ok"))
+    alerts = [] if ok else [{"sev": "SEV1", "code": "uat_smoke_red", "detail": f"{s.get('passed')}/{s.get('total')} passed"}]
+    return {"ok": ok, "passed": s.get("passed"), "total": s.get("total"), "checked_at": s.get("checked_at")}, alerts
+
+
+def check_latest_exam(exam_latest: Path = EXAM_LATEST) -> tuple[dict, list[dict]]:
+    """Surface incomplete weekly exams as one SEV2 alert without pinning SEV1 Kuma red."""
+    if not exam_latest.is_file():
+        return {"status": "missing"}, []
+    try:
+        data = json.loads(exam_latest.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"status": "unreadable"}, [{"sev": "SEV2", "code": "exam_report_unreadable", "detail": type(exc).__name__}]
+    status = str(data.get("status") or "unknown")
+    errors = [str(e) for e in (data.get("errors") or [])]
+    if status == "incomplete":
+        detail = "; ".join(errors)[:160] or "exam report marked incomplete"
+        return {"status": status, "errors": errors}, [{"sev": "SEV2", "code": "exam_incomplete", "detail": detail}]
+    if status == "failed":
+        detail = "; ".join(errors)[:160] or "exam report marked failed"
+        return {"status": status, "errors": errors}, [{"sev": "SEV1", "code": "exam_failed", "detail": detail}]
+    return {"status": status, "errors": errors}, []
+
+
+def _post_agile_alert(new_alerts: list[dict[str, Any]], report: dict[str, Any]) -> str:
+    if not AGILE_TOKEN_FILE.is_file():
+        return "agile:no_token"
+    tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if not tok:
+        return "agile:empty_token"
+    has_new_sev1 = any(str(a.get("sev") or "").upper() == "SEV1" for a in new_alerts)
+    recipients = ["neon", "hq"] if has_new_sev1 else ["neon"]
+    summary = "; ".join(f"[{a.get('sev')}] {a.get('code')}: {a.get('detail')}" for a in new_alerts)
+    topic = f"Watchdog new alert ({len(new_alerts)}): {new_alerts[0].get('code')}"
+    body = (
+        f"New watchdog alert(s) at {report.get('checked_at')} (overall status={report.get('status')}, "
+        f"total active alerts={report.get('alert_count')}):\n- "
+        + "\n- ".join(f"[{a.get('sev')}] {a.get('code')}: {a.get('detail')}" for a in new_alerts)
+        + f"\n\nSummary: {summary[:400]}"
+    )
+    results = []
+    for rcpt in recipients:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "post_handoff",
+                "arguments": {
+                    "recipient": rcpt,
+                    "topic": topic[:120],
+                    "body": body,
+                    "ref_id": "watchdog-alert",
+                },
+            },
+        }
+        req = urllib.request.Request(
+            AGILE_MCP_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8", errors="replace")
+            if not (200 <= status < 300):
+                results.append(f"agile_err:{rcpt}:HTTP{status}")
+                continue
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or parsed.get("id") != 1:
+                results.append(f"agile_err:{rcpt}:InvalidEnvelope")
+                continue
+            if parsed.get("error"):
+                results.append(f"agile_err:{rcpt}:RpcError")
+                continue
+            result = parsed.get("result")
+            if not isinstance(result, dict):
+                results.append(f"agile_err:{rcpt}:MissingResult")
+                continue
+            if result.get("isError"):
+                results.append(f"agile_err:{rcpt}:ToolError")
+                continue
+            results.append(f"agile:{rcpt}")
+        except Exception as exc:
+            results.append(f"agile_err:{rcpt}:{type(exc).__name__}")
+    return ",".join(results)
+
+
+def dispatch_notifications(
+    report: dict[str, Any],
+    *,
+    state_file: Path = ALERT_STATE,
+    alert_cfg_path: Path = ALERT_CFG,
+    send_new_fn: Callable[[list[dict[str, Any]], dict[str, Any]], str] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Push Kuma up/down on SEV1 and emit one message for every NEW alert even while already red."""
+    alerts = list(report.get("alerts") or [])
+    prev_keys = load_prev_alert_keys(state_file)
+    curr_keys = {_alert_key(a) for a in alerts}
+    new_alerts = compute_new_alerts(alerts, prev_keys)
+    has_sev1 = any(str(a.get("sev") or "").upper() == "SEV1" for a in alerts)
+    sent: list[str] = []
+
+    cfg: dict[str, Any] = {}
+    if alert_cfg_path.is_file():
+        cfg = json.loads(alert_cfg_path.read_text(encoding="utf-8"))
+
+    # Kuma up/down tracks SEV1 strictly (story 0ecc8cce / HQ d079b54e).
+    if cfg.get("kuma_push_url"):
+        parts = urllib.parse.urlsplit(str(cfg["kuma_push_url"]).strip())
+        base = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        status = "down" if has_sev1 else "up"
+        msg = "OK" if not alerts else "; ".join(f"{a['code']}:{a['detail']}" for a in alerts)[:200]
+        url = f"{base}?status={status}&msg={urllib.parse.quote(msg)}&ping="
+        try:
+            urllib.request.urlopen(url, timeout=10).read()
+            sent.append(f"kuma:{status}")
+        except Exception as exc:
+            sent.append(f"kuma_err:{type(exc).__name__}")
+
+    delivered = True
+    if new_alerts:
+        sender = send_new_fn or _post_agile_alert
+        send_res = sender(new_alerts, report)
+        sent.append(send_res)
+        agile_ok = bool(send_res) and not any(
+            part.startswith(("agile_err:", "agile:no_token", "agile:empty_token"))
+            for part in send_res.split(",")
+        )
+        webhook_ok = False
+        if cfg.get("webhook_url"):
+            req = urllib.request.Request(
+                cfg["webhook_url"],
+                data=json.dumps({**report, "new_alerts": new_alerts}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=10).read()
+                sent.append("webhook")
+                webhook_ok = True
+            except Exception as exc:
+                sent.append(f"webhook_err:{type(exc).__name__}")
+        delivered = agile_ok or webhook_ok
+
+    # Only record newly arrived keys after at least one alarm channel succeeded so transient failures retry.
+    keys_to_save = curr_keys if delivered else (prev_keys & curr_keys)
+    save_alert_keys(keys_to_save, state_file)
+    return ",".join(s for s in sent if s) or "configured_noop", new_alerts
+
+
+def main() -> int:
+    try:
+        timers, a1 = _check_timers()
+        backups, a2 = _check_backups()
+        agent, a3 = _check_agent_stuck()
+        agile, a4 = _check_agile_progress()
+        smoke, a5 = _check_uat_smoke()
+        exam, a6 = check_latest_exam()
+        alerts = a1 + a2 + a3 + a4 + a5 + a6
+        has_sev1 = any(a["sev"] == "SEV1" for a in alerts)
+        report: dict[str, Any] = {
+            "checked_at": datetime.now(UTC).isoformat(),
+            "status": "CRITICAL" if has_sev1 else ("WARN" if alerts else "OK"),
+            "quiet_hours_et": _is_quiet_hours_et(),
+            "alert_count": len(alerts),
+            "alerts": alerts,
+            "timers": timers,
+            "backups": backups,
+            "agent": agent,
+            "agile": agile,
+            "uat_smoke": smoke,
+            "exam": exam,
+        }
+        notify_res, new_alerts = dispatch_notifications(report)
+        report["new_alert_count"] = len(new_alerts)
+        report["notify_result"] = notify_res
+        if OUT_JSON.parent.is_dir():
+            OUT_JSON.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            subprocess.run(["chown", "sovworks-uat:sovworks-uat", str(OUT_JSON)], check=False)
+        print(json.dumps(report, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"sov-ops-watchdog error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

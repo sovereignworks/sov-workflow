@@ -1,0 +1,686 @@
+#!/usr/bin/env python3
+"""Read-only nightly file-by-file SHA-256 drift checker: live deployments vs mirror origin/main.
+
+Never modifies any deployed file or git mirror. Reports exact modified/missing/extra paths
+and sends a JSON-RPC /mcp Agile alert when un-allowlisted drift is detected.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+MIRROR_ROOT = Path("/var/lib/sovworks/mirrors")
+DEFAULT_STATE_FILE = Path("/var/lib/sovworks/ops/live_drift_state.json")
+AGILE_MCP_URL = "http://127.0.0.1:18780/mcp"
+AGILE_TOKEN_FILE = Path("/etc/sovworks/agile_token_agent_factory")
+ALERT_RECIPIENTS = ("neon", "hq")
+SKIP_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "venv", ".venv", ".git"})
+SKIP_SUFFIXES = (".pyc", ".pyo")
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+DEFAULT_TARGETS: list[dict[str, Any]] = [
+    {"name": "sov-workflow", "kind": "dir", "repo": "sov-workflow", "live_path": "/opt/sovworks/sov-workflow/current"},
+    {"name": "sov-qa", "kind": "dir", "repo": "sov-qa", "live_path": "/opt/sovworks/sov-qa/current"},
+    {"name": "sov-agent", "kind": "dir", "repo": "sov-agent", "live_path": "/opt/sovworks/sov-agent/current"},
+    {"name": "sov-agile", "kind": "dir", "repo": "sov-agile", "live_path": "/opt/sovworks/sov-agile/current"},
+    {"name": "sov-control", "kind": "dir", "repo": "sov-control", "live_path": "/opt/sovworks/sov-control/current"},
+    {"name": "sov-templates", "kind": "dir", "repo": "sov-templates", "live_path": "/opt/sovworks/sov-templates/current"},
+    {"name": "sov-shell-uat", "kind": "dir", "repo": "sov-shell", "live_path": "/opt/sovworks/uat/current/sov-shell"},
+    {"name": "sbin:sov-ops-watchdog", "kind": "file", "repo": "sov-workflow", "repo_path": "tools/sov-ops-watchdog", "live_path": "/usr/local/sbin/sov-ops-watchdog"},
+    {"name": "sbin:sov-weekly-exam", "kind": "file", "repo": "sov-workflow", "repo_path": "tools/sov-weekly-exam", "live_path": "/usr/local/sbin/sov-weekly-exam"},
+    {"name": "sbin:sov-mirror-sync", "kind": "file", "repo": "sov-qa", "repo_path": "tools/sov-mirror-sync", "live_path": "/usr/local/sbin/sov-mirror-sync"},
+    # These three host auth scripts live in /usr/local/sbin and are intentionally tracked as drift
+    # (repo_file_missing on main) until sov-agent#105 merges deploy/auth/* onto main.
+    {"name": "sbin:sov-claude-oauth-renew", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-claude-oauth-renew", "live_path": "/usr/local/sbin/sov-claude-oauth-renew"},
+    {"name": "sbin:sov-codex-oauth-renew", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-codex-oauth-renew", "live_path": "/usr/local/sbin/sov-codex-oauth-renew"},
+    {"name": "sbin:sov-vendor-auth-alarm", "kind": "file", "repo": "sov-agent", "repo_path": "deploy/auth/sov-vendor-auth-alarm", "live_path": "/usr/local/sbin/sov-vendor-auth-alarm"},
+]
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_ref(mirror_dir: Path, ref: str = "refs/heads/main") -> str:
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    r = subprocess.run([*g, "rev-parse", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True, check=False)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    raise RuntimeError(f"cannot_resolve_ref:{mirror_dir}:{ref}")
+
+
+def _is_skipped_rel(rel: str) -> bool:
+    parts = rel.split("/")
+    return any(p in SKIP_DIR_NAMES for p in parts[:-1]) or parts[-1].endswith(SKIP_SUFFIXES)
+
+
+def _sha256_symlink_target(target: str) -> str:
+    return _sha256_bytes(b"symlink\0" + target.encode("utf-8", errors="surrogateescape"))
+
+
+def _repo_file_hashes(mirror_dir: Path, sha: str) -> dict[str, str]:
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    listing = subprocess.check_output([*g, "ls-tree", "-r", "-z", sha])
+    entries: list[tuple[str, str, str]] = []
+    for rec in listing.split(b"\0"):
+        if not rec:
+            continue
+        meta, raw_path = rec.split(b"\t", 1)
+        mode, obj_type, oid = meta.decode("ascii").split(" ", 2)
+        if obj_type != "blob" or mode not in ("100644", "100755", "120000"):
+            continue
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        if _is_skipped_rel(rel):
+            continue
+        entries.append((mode, oid, rel))
+    hashes: dict[str, str] = {}
+    if not entries:
+        return hashes
+    batch_in = "".join(f"{oid}\n" for _, oid, _ in entries).encode("ascii")
+    proc = subprocess.run([*g, "cat-file", "--batch"], input=batch_in, capture_output=True, check=True)
+    buf = proc.stdout
+    pos = 0
+    for mode, _oid, rel in entries:
+        nl = buf.index(b"\n", pos)
+        header = buf[pos:nl].decode("ascii").split(" ")
+        size = int(header[2])
+        start = nl + 1
+        data = buf[start : start + size]
+        pos = start + size + 1
+        if mode == "120000":
+            hashes[rel] = _sha256_symlink_target(data.decode("utf-8", errors="surrogateescape"))
+        else:
+            hashes[rel] = _sha256_bytes(data)
+    return hashes
+
+
+def _repo_single_file_hash(mirror_dir: Path, sha: str, repo_path: str) -> str | None:
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    r = subprocess.run([*g, "show", f"{sha}:{repo_path}"], capture_output=True, check=False)
+    if r.returncode != 0:
+        return None
+    return _sha256_bytes(r.stdout)
+
+
+def _record_dir_entry(live_dir: Path, path: Path, hashes: dict[str, str]) -> None:
+    rel = path.relative_to(live_dir).as_posix()
+    if _is_skipped_rel(rel):
+        return
+    if path.is_symlink():
+        hashes[rel] = _sha256_symlink_target(os.readlink(path))
+    elif path.is_file():
+        hashes[rel] = _sha256_file(path)
+
+
+def _live_dir_hashes(live_dir: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(live_dir, onerror=_on_walk_error):
+        base = Path(dirpath)
+        real_dirs: list[str] = []
+        for name in sorted(dirnames):
+            dp = base / name
+            if dp.is_symlink():
+                _record_dir_entry(live_dir, dp, hashes)
+            elif name not in SKIP_DIR_NAMES:
+                real_dirs.append(name)
+        dirnames[:] = real_dirs
+        for name in sorted(filenames):
+            _record_dir_entry(live_dir, base / name, hashes)
+    return hashes
+
+
+def _validate_ignore_patterns(ignore_patterns: dict[str, str] | None) -> dict[str, str]:
+    if ignore_patterns is None:
+        return {}
+    if not isinstance(ignore_patterns, dict):
+        raise ValueError("ignore_patterns_must_be_dict")
+    cleaned: dict[str, str] = {}
+    for pat, reason in ignore_patterns.items():
+        if not isinstance(pat, str) or not pat.strip():
+            raise ValueError("ignore_pattern_must_be_non_empty_str")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"ignore_pattern_missing_reason:{pat}")
+        cleaned[pat.strip()] = reason.strip()
+    return cleaned
+
+
+def _matching_ignore_reason(rel: str, ignore: dict[str, str]) -> str | None:
+    for pat, reason in ignore.items():
+        if fnmatch.fnmatchcase(rel, pat):
+            return reason
+    return None
+
+
+def _detect_live_sha(live_path: Path) -> str | None:
+    sha_file = live_path / "SOURCE_SHA"
+    if sha_file.is_file():
+        first = sha_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        cand = first[0].strip().lower() if first else ""
+        if _HEX_SHA_RE.fullmatch(cand):
+            return cand
+    resolved_name = live_path.resolve().name.strip().lower()
+    if _HEX_SHA_RE.fullmatch(resolved_name):
+        return resolved_name
+    return None
+
+
+def _classify_dir_ancestor(
+    mirror_dir: Path,
+    live_path: Path,
+    main_sha: str,
+    main_exp: dict[str, str],
+    act_map: dict[str, str],
+    ignore: dict[str, str],
+    stale_rollout_days: int,
+) -> tuple[str, str | None, float | None]:
+    live_sha_raw = _detect_live_sha(live_path)
+    if not live_sha_raw:
+        return "unknown_live_drift", None, None
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    rev = subprocess.run([*g, "rev-parse", "--verify", f"{live_sha_raw}^{{commit}}"], capture_output=True, text=True, check=False)
+    if rev.returncode != 0 or not rev.stdout.strip():
+        return "unknown_live_drift", live_sha_raw, None
+    live_sha = rev.stdout.strip().lower()
+    if not live_sha.startswith(live_sha_raw):
+        return "unknown_live_drift", live_sha_raw, None
+    anc = subprocess.run([*g, "merge-base", "--is-ancestor", live_sha, main_sha], capture_output=True, check=False)
+    if anc.returncode != 0:
+        return "unknown_live_drift", live_sha[:12], None
+    live_exp = _repo_file_hashes(mirror_dir, live_sha)
+    if any(live_exp[p] != act_map[p] for p in (live_exp.keys() & act_map.keys())):
+        return "unknown_live_drift", live_sha[:12], None
+    extra_vs_live = act_map.keys() - live_exp.keys()
+    # Never treat a live file tracked on main with unexpected bytes as an ignorable ancestor extra.
+    if any(p in main_exp and main_exp[p] != act_map[p] for p in extra_vs_live):
+        return "unknown_live_drift", live_sha[:12], None
+    unignored_missing = [p for p in (live_exp.keys() - act_map.keys()) if _matching_ignore_reason(p, ignore) is None]
+    unignored_extra = [p for p in extra_vs_live if _matching_ignore_reason(p, ignore) is None]
+    if unignored_missing or unignored_extra:
+        return "unknown_live_drift", live_sha[:12], None
+    log = subprocess.run([*g, "log", "--first-parent", "--reverse", "--format=%ct", f"{live_sha}..{main_sha}"], capture_output=True, text=True, check=False)
+    lines = [ln.strip() for ln in log.stdout.splitlines() if ln.strip()]
+    if log.returncode != 0 or not lines:
+        return "unknown_live_drift", live_sha[:12], None
+    oldest_merged_ts = int(lines[0])
+    raw_behind_days = max(0.0, (datetime.now(UTC).timestamp() - oldest_merged_ts) / 86400.0)
+    kind = "stale_rollout" if raw_behind_days >= stale_rollout_days else "recent_rollout_pending"
+    return kind, live_sha[:12], round(raw_behind_days, 2)
+
+
+def _load_ancestor_hashes(mirror_dir: Path, live_path: Path) -> dict[str, str] | None:
+    live_sha_raw = _detect_live_sha(live_path)
+    if not live_sha_raw:
+        return None
+    g = ["git", "-c", f"safe.directory={mirror_dir}", "-C", str(mirror_dir)]
+    rev = subprocess.run([*g, "rev-parse", "--verify", f"{live_sha_raw}^{{commit}}"], capture_output=True, text=True, check=False)
+    if rev.returncode != 0 or not rev.stdout.strip():
+        return None
+    resolved = rev.stdout.strip().lower()
+    if not resolved.startswith(live_sha_raw):
+        return None
+    return _repo_file_hashes(mirror_dir, resolved)
+
+
+def _partition_dir_diff(
+    exp_map: dict[str, str],
+    act_map: dict[str, str],
+    live_exp_opt: dict[str, str] | None,
+    ignore: dict[str, str],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    modified = sorted(p for p in (exp_map.keys() & act_map.keys()) if exp_map[p] != act_map[p])
+    raw_missing = sorted(exp_map.keys() - act_map.keys())
+    raw_extra = sorted(act_map.keys() - exp_map.keys())
+    anc_modified = {
+        p for p in raw_extra
+        if live_exp_opt is not None and p in live_exp_opt and live_exp_opt[p] != act_map[p]
+    }
+    missing = [p for p in raw_missing if _matching_ignore_reason(p, ignore) is None]
+    extra = [p for p in raw_extra if p in anc_modified or _matching_ignore_reason(p, ignore) is None]
+    ignored = sorted(
+        [p for p in raw_missing if _matching_ignore_reason(p, ignore) is not None]
+        + [p for p in raw_extra if p not in anc_modified and _matching_ignore_reason(p, ignore) is not None]
+    )
+    return modified, missing, extra, ignored
+
+
+def check_target(
+    target: dict[str, Any],
+    *,
+    mirror_root: Path = MIRROR_ROOT,
+    max_sample_paths: int = 12,
+    ignore_patterns: dict[str, str] | None = None,
+    stale_rollout_days: int = 7,
+) -> dict[str, Any]:
+    """Compare one live directory or single file against its mirror main branch SHA-256 by SHA-256."""
+    ignore = _validate_ignore_patterns(ignore_patterns)
+    name = str(target["name"])
+    repo = str(target["repo"])
+    live_path = Path(str(target["live_path"]))
+    mirror_dir = Path(str(target.get("mirror_dir") or (mirror_root / f"{repo}.git")))
+    if not mirror_dir.is_dir():
+        return {"name": name, "repo": repo, "ok": False, "drift_kind": "error", "error": f"mirror_missing:{mirror_dir}"}
+    if not live_path.exists():
+        return {"name": name, "repo": repo, "ok": False, "drift_kind": "error", "error": f"live_missing:{live_path}"}
+    sha = _git_ref(mirror_dir)
+    if target.get("kind") == "file":
+        repo_path = str(target["repo_path"])
+        exp = _repo_single_file_hash(mirror_dir, sha, repo_path)
+        if exp is None:
+            return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "drift_kind": "error", "error": f"repo_file_missing:{repo_path}"}
+        act = _sha256_file(live_path)
+        if exp == act:
+            return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": True, "modified": [], "missing": [], "extra": []}
+        sig_hash = _sha256_bytes(
+            json.dumps({"modified": {repo_path: {"actual": act, "expected": exp}}, "missing": {}, "extra": {}}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        return {"name": name, "repo": repo, "main_sha": sha[:12], "ok": False, "drift_kind": "unknown_live_drift", "modified": [repo_path], "missing": [], "extra": [], "sig_hash": sig_hash}
+
+    live_exp_opt = _load_ancestor_hashes(mirror_dir, live_path)
+    exp_map = _repo_file_hashes(mirror_dir, sha)
+    act_map = _live_dir_hashes(live_path)
+    modified, missing, extra, ignored = _partition_dir_diff(exp_map, act_map, live_exp_opt, ignore)
+    ok = not (modified or missing or extra)
+    cap = max(1, int(max_sample_paths))
+    sig_hash = _sha256_bytes(
+        json.dumps(
+            {
+                "modified": {p: {"actual": act_map[p], "expected": exp_map[p]} for p in modified},
+                "missing": {p: exp_map[p] for p in missing},
+                "extra": {p: act_map[p] for p in extra},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    out: dict[str, Any] = {
+        "name": name,
+        "repo": repo,
+        "main_sha": sha[:12],
+        "ok": ok,
+        "modified_count": len(modified),
+        "missing_count": len(missing),
+        "extra_count": len(extra),
+        "ignored_count": len(ignored),
+        "modified": modified[:cap],
+        "missing": missing[:cap],
+        "extra": extra[:cap],
+        "ignored": ignored[:cap],
+        "sig_hash": sig_hash,
+        "truncated": len(modified) > cap or len(missing) > cap or len(extra) > cap or len(ignored) > cap,
+    }
+    if not ok:
+        drift_kind, live_sha, behind_days = _classify_dir_ancestor(
+            mirror_dir, live_path, sha, exp_map, act_map, ignore, stale_rollout_days
+        )
+        out["drift_kind"] = drift_kind
+        if live_sha:
+            out["live_sha"] = live_sha
+        if behind_days is not None:
+            out["oldest_unreleased_days"] = behind_days
+    return out
+
+
+def _post_agile_handoff(topic: str, body: str, ref_id: str, recipients: tuple[str, ...] | None = None) -> str:
+    if not AGILE_TOKEN_FILE.is_file():
+        return "agile:no_token"
+    tok = AGILE_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if not tok:
+        return "agile:empty_token"
+    targets = recipients if recipients is not None else ALERT_RECIPIENTS
+    results = []
+    for rcpt in targets:
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "post_handoff", "arguments": {"recipient": rcpt, "topic": topic[:120], "body": body, "ref_id": ref_id}},
+        }
+        req = urllib.request.Request(
+            AGILE_MCP_URL,
+            data=json.dumps(rpc).encode("utf-8"),
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                status = getattr(resp, "status", 200)
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            res = parsed.get("result") if isinstance(parsed, dict) else None
+            if not (200 <= status < 300) or not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or parsed.get("id") != 1 or parsed.get("error") or not isinstance(res, dict) or res.get("isError"):
+                results.append(f"agile_err:{rcpt}:BadEnvelope")
+                continue
+            results.append(f"agile:{rcpt}")
+        except Exception as exc:
+            results.append(f"agile_err:{rcpt}:{type(exc).__name__}")
+    return ",".join(results)
+
+
+def _format_finding_lines(findings: list[dict[str, Any]]) -> list[str]:
+    lines = []
+    for f in findings:
+        if f.get("error"):
+            lines.append(f"- `{f['name']}` ({f['repo']}): {f['error']}")
+        elif f.get("drift_kind") == "stale_rollout":
+            lines.append(
+                f"- `{f['name']}` ({f['repo']} live `{f.get('live_sha')}` vs main `{f.get('main_sha')}`, "
+                f"oldest unreleased `{f.get('oldest_unreleased_days')}d`): "
+                f"modified={f.get('modified_count', 0)} missing={f.get('missing_count', 0)}"
+            )
+        else:
+            lines.append(
+                f"- `{f['name']}` ({f['repo']} @ `{f.get('main_sha')}`): "
+                f"modified={f.get('modified_count', len(f.get('modified', [])))} "
+                f"missing={f.get('missing_count', len(f.get('missing', [])))} "
+                f"extra={f.get('extra_count', len(f.get('extra', [])))}"
+            )
+    return lines
+
+
+def _send_alert(findings: list[dict[str, Any]], checked_at: str, recipients: tuple[str, ...] | None = None) -> str:
+    body = f"LIVE != MAIN unknown drift detected at {checked_at} ({len(findings)} target(s)):\n" + "\n".join(_format_finding_lines(findings))
+    topic = f"LIVE != MAIN drift ({len(findings)}): {findings[0]['name']}"
+    return _post_agile_handoff(topic, body, "live-drift", recipients=recipients)
+
+
+def _send_stale_list(
+    findings: list[dict[str, Any]], checked_at: str, stale_rollout_days: int, recipients: tuple[str, ...] | None = None,
+) -> str:
+    body = f"Late rollouts (merged > {stale_rollout_days}d ago, live is a verified main ancestor) at {checked_at} ({len(findings)} target(s)):\n" + "\n".join(_format_finding_lines(findings))
+    topic = f"Late rollouts (>{stale_rollout_days}d) ({len(findings)}): {findings[0]['name']}"
+    return _post_agile_handoff(topic, body, "live-drift-stale", recipients=recipients)
+
+
+def _signature_for(findings: list[dict[str, Any]]) -> str:
+    if not findings:
+        return ""
+    canonical = sorted(
+        [
+            {
+                "name": f.get("name"),
+                "drift_kind": f.get("drift_kind"),
+                "live_sha": f.get("live_sha"),
+                "error": f.get("error"),
+                "modified_count": f.get("modified_count", len(f.get("modified", []))),
+                "missing_count": f.get("missing_count", len(f.get("missing", []))),
+                "extra_count": f.get("extra_count", len(f.get("extra", []))),
+                "sig_hash": f.get("sig_hash") or _sha256_bytes(
+                    json.dumps(
+                        {"modified": f.get("modified", []), "missing": f.get("missing", []), "extra": f.get("extra", [])},
+                        sort_keys=True, separators=(",", ":"),
+                    ).encode("utf-8")
+                ),
+            }
+            for f in findings
+        ],
+        key=lambda x: str(x["name"]),
+    )
+    return _sha256_bytes(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+def _coerce_sig_map(raw: dict[str, Any], map_key: str, legacy_key: str) -> dict[str, str]:
+    if map_key in raw:
+        existing = raw[map_key]
+        if not isinstance(existing, dict):
+            raise ValueError(f"drift_state_{map_key}_must_be_dict")
+        out: dict[str, str] = {}
+        for k, v in existing.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError(f"drift_state_{map_key}_entry_must_be_str")
+            out[k] = v
+        return out
+    legacy = raw.get(legacy_key)
+    if legacy is None:
+        return {}
+    if not isinstance(legacy, str):
+        raise ValueError(f"drift_state_{legacy_key}_must_be_str")
+    return {r: legacy for r in ALERT_RECIPIENTS} if legacy else {}
+
+
+def _load_state(state_file: Path | None) -> dict[str, Any]:
+    if state_file is None or not state_file.exists():
+        return {"alarm_sigs": {}, "stale_sigs": {}}
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("drift_state_must_be_dict")
+    return {
+        "alarm_sigs": _coerce_sig_map(raw, "alarm_sigs", "alarm_sig"),
+        "stale_sigs": _coerce_sig_map(raw, "stale_sigs", "stale_sig"),
+    }
+
+
+def _save_state(state_file: Path | None, state: dict[str, Any]) -> None:
+    if state_file is None:
+        return
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(state_file.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, state_file)
+
+
+def _send_channel_per_recipient(
+    *,
+    label: str,
+    sig: str,
+    sig_map: dict[str, str],
+    send_fn: Any,
+) -> list[str]:
+    pending = tuple(r for r in ALERT_RECIPIENTS if sig_map.get(r, "") != sig)
+    if not pending:
+        return []
+    res = send_fn(pending)
+    ok_rcpts = {tok.split(":", 1)[1] for tok in res.split(",") if tok.startswith("agile:")}
+    for r in pending:
+        if r in ok_rcpts:
+            sig_map[r] = sig
+    return [f"{label}:{res}"]
+
+
+def _dispatch_dedup_notifications(
+    *,
+    alarm_findings: list[dict[str, Any]],
+    stale_findings: list[dict[str, Any]],
+    prev_state: dict[str, Any],
+    checked_at: str,
+    stale_rollout_days: int,
+    state_file: Path | None,
+) -> str:
+    alarm_sig = _signature_for(alarm_findings)
+    stale_sig = _signature_for(stale_findings)
+    next_state = {"alarm_sigs": dict(prev_state["alarm_sigs"]), "stale_sigs": dict(prev_state["stale_sigs"])}
+    parts: list[str] = []
+    parts.extend(
+        _send_channel_per_recipient(
+            label="alarm",
+            sig=alarm_sig,
+            sig_map=next_state["alarm_sigs"],
+            send_fn=(
+                (lambda rcpts: _send_alert(alarm_findings, checked_at, recipients=rcpts))
+                if alarm_findings
+                else (lambda rcpts: _post_agile_handoff("LIVE != MAIN drift cleared", f"All unknown live drift cleared at {checked_at}.", "live-drift", recipients=rcpts))
+            ),
+        )
+    )
+    parts.extend(
+        _send_channel_per_recipient(
+            label="stale",
+            sig=stale_sig,
+            sig_map=next_state["stale_sigs"],
+            send_fn=(
+                (lambda rcpts: _send_stale_list(stale_findings, checked_at, stale_rollout_days, recipients=rcpts))
+                if stale_findings
+                else (lambda rcpts: _post_agile_handoff(f"Late rollouts (>{stale_rollout_days}d) cleared", f"All late rollouts cleared at {checked_at}.", "live-drift-stale", recipients=rcpts))
+            ),
+        )
+    )
+    _save_state(state_file, next_state)
+    return ";".join(parts) if parts else "unchanged"
+
+
+def _bucket_for_result(res: dict[str, Any], allow: dict[str, str]) -> str:
+    if res["ok"]:
+        return "ok"
+    reason = allow.get(res["name"]) if not res.get("error") else None
+    if reason:
+        res["allow_pending_reason"] = reason
+        return "pending"
+    kind = res.get("drift_kind")
+    if kind in ("stale_rollout", "recent_rollout_pending"):
+        return str(kind)
+    return "alarm"
+
+
+def _emit_notifications(
+    *,
+    notify: bool,
+    unallowed_drift: list[dict[str, Any]],
+    stale_rollouts: list[dict[str, Any]],
+    prev_state: dict[str, str],
+    checked_at: str,
+    stale_rollout_days: int,
+    state_file: Path | None,
+) -> str:
+    if not notify:
+        return "noop"
+    if state_file is not None:
+        return _dispatch_dedup_notifications(
+            alarm_findings=unallowed_drift,
+            stale_findings=stale_rollouts,
+            prev_state=prev_state,
+            checked_at=checked_at,
+            stale_rollout_days=stale_rollout_days,
+            state_file=state_file,
+        )
+    parts: list[str] = []
+    if unallowed_drift:
+        parts.append(_send_alert(unallowed_drift, checked_at))
+    if stale_rollouts:
+        parts.append(_send_stale_list(stale_rollouts, checked_at, stale_rollout_days))
+    return ";".join(parts) if parts else "noop"
+
+
+def run_drift_check(
+    targets: list[dict[str, Any]] | None = None,
+    *,
+    mirror_root: Path = MIRROR_ROOT,
+    allow_pending: dict[str, str] | None = None,
+    ignore_patterns: dict[str, str] | None = None,
+    stale_rollout_days: int = 7,
+    state_file: Path | None = None,
+    max_sample_paths: int = 12,
+    notify: bool = False,
+) -> dict[str, Any]:
+    """Run drift checks, separating unknown live code alarms from stale ancestor rollouts."""
+    allow = allow_pending or {}
+    ignore = _validate_ignore_patterns(ignore_patterns)
+    if type(stale_rollout_days) is not int or stale_rollout_days < 0:
+        raise ValueError("stale_rollout_days_must_be_non_negative_int")
+    prev_state = _load_state(state_file)
+    checked_at = datetime.now(UTC).isoformat()
+    results: list[dict[str, Any]] = []
+    buckets: dict[str, list[dict[str, Any]]] = {"alarm": [], "stale_rollout": [], "recent_rollout_pending": [], "pending": []}
+    for tgt in targets if targets is not None else DEFAULT_TARGETS:
+        try:
+            res = check_target(
+                tgt,
+                mirror_root=mirror_root,
+                max_sample_paths=max_sample_paths,
+                ignore_patterns=ignore,
+                stale_rollout_days=stale_rollout_days,
+            )
+        except Exception as exc:
+            res = {"name": str(tgt.get("name")), "repo": str(tgt.get("repo")), "ok": False, "drift_kind": "error", "error": f"{type(exc).__name__}:{exc}"}
+        bucket = _bucket_for_result(res, allow)
+        if bucket in buckets:
+            buckets[bucket].append(res)
+        results.append(res)
+    notify_result = _emit_notifications(
+        notify=notify,
+        unallowed_drift=buckets["alarm"],
+        stale_rollouts=buckets["stale_rollout"],
+        prev_state=prev_state,
+        checked_at=checked_at,
+        stale_rollout_days=stale_rollout_days,
+        state_file=state_file,
+    )
+    return {
+        "checked_at": checked_at,
+        "ok": not buckets["alarm"],
+        "target_count": len(results),
+        "drift_count": len(buckets["alarm"]),
+        "stale_rollout_count": len(buckets["stale_rollout"]),
+        "recent_rollout_count": len(buckets["recent_rollout_pending"]),
+        "pending_count": len(buckets["pending"]),
+        "stale_rollout_days": stale_rollout_days,
+        "ignore_patterns": ignore,
+        "notify_result": notify_result,
+        "results": results,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, default=Path("/etc/sovworks/live_drift_targets.json"))
+    parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
+    parser.add_argument("--stale-rollout-days", type=int, default=None)
+    parser.add_argument("--notify", action="store_true")
+    parser.add_argument("--max-sample-paths", type=int, default=12)
+    args = parser.parse_args(argv)
+    try:
+        targets = None
+        allow_pending: dict[str, str] = {}
+        ignore_patterns: dict[str, str] = {}
+        stale_days = 7
+        if args.config.is_file():
+            cfg = json.loads(args.config.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                raise ValueError("drift_config_must_be_dict")
+            if isinstance(cfg.get("targets"), list):
+                targets = cfg["targets"]
+            if isinstance(cfg.get("allow_pending"), dict):
+                allow_pending = {str(k): str(v) for k, v in cfg["allow_pending"].items()}
+            if "ignore_patterns" in cfg:
+                ignore_patterns = _validate_ignore_patterns(cfg["ignore_patterns"])
+            if "stale_rollout_days" in cfg:
+                stale_days = cfg["stale_rollout_days"]
+        if args.stale_rollout_days is not None:
+            stale_days = args.stale_rollout_days
+        report = run_drift_check(
+            targets,
+            allow_pending=allow_pending,
+            ignore_patterns=ignore_patterns,
+            stale_rollout_days=stale_days,
+            state_file=args.state_file,
+            max_sample_paths=args.max_sample_paths,
+            notify=args.notify,
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"sov-live-drift-check error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

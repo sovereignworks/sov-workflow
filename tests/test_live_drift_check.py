@@ -1,0 +1,297 @@
+"""Tests for read-only LIVE = MAIN file-by-file SHA-256 drift checker."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "tools" / "sov-live-drift-check"
+
+
+def _load():
+    loader = importlib.machinery.SourceFileLoader("sov_live_drift_check", str(SCRIPT_PATH))
+    spec = importlib.util.spec_from_loader("sov_live_drift_check", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _init_repo_and_bare(td: Path, files: dict[str, str]) -> tuple[Path, Path]:
+    work = td / "work"
+    bare = td / "demo.git"
+    work.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.email", "t@example.com"], check=True)
+    for rel, content in files.items():
+        fp = work / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "--bare", str(work), str(bare)], check=True, capture_output=True)
+    return work, bare
+
+
+class TestLiveDriftCheck(unittest.TestCase):
+    def test_clean_match_and_planted_dir_and_file_drift(self) -> None:
+        mod = _load()
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            live, bare = _init_repo_and_bare(td, {"app/main.py": "print(1)\n", ".gitignore": "*.pyc\n", "tools/run": "#!/bin/sh\necho ok\n"})
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "app").mkdir()
+            (live_dir / "app" / "main.py").write_text("print(1)\n", encoding="utf-8")
+            (live_dir / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+            (live_dir / "tools").mkdir()
+            (live_dir / "tools" / "run").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            # Ignored __pycache__ should not trigger drift
+            (live_dir / "app" / "__pycache__").mkdir()
+            (live_dir / "app" / "__pycache__" / "main.cpython-312.pyc").write_bytes(b"junk")
+
+            targets = [
+                {"name": "demo", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)},
+                {"name": "sbin:run", "kind": "file", "repo": "demo", "mirror_dir": str(bare), "repo_path": "tools/run", "live_path": str(live_dir / "tools" / "run")},
+            ]
+            rep_ok = mod.run_drift_check(targets, notify=False)
+            self.assertTrue(rep_ok["ok"])
+            self.assertEqual(rep_ok["drift_count"], 0)
+
+            # Plant modified + extra file drift
+            (live_dir / "app" / "main.py").write_text("print(2)\n", encoding="utf-8")
+            (live_dir / "extra.txt").write_text("drift\n", encoding="utf-8")
+            (live_dir / "tools" / "run").write_text("#!/bin/sh\necho drift\n", encoding="utf-8")
+            rep_bad = mod.run_drift_check(targets, notify=False)
+            self.assertFalse(rep_bad["ok"])
+            self.assertEqual(rep_bad["drift_count"], 2)
+            self.assertEqual(rep_bad["results"][0]["modified"], ["app/main.py", "tools/run"])
+            self.assertEqual(rep_bad["results"][0]["extra"], ["extra.txt"])
+            self.assertEqual(rep_bad["results"][1]["modified"], ["tools/run"])
+
+            # allow_pending tracks documented pending deploy without masking it in results
+            rep_pend = mod.run_drift_check(targets, allow_pending={"demo": "waiting #79/#105", "sbin:run": "pending"}, notify=False)
+            self.assertTrue(rep_pend["ok"])
+            self.assertEqual(rep_pend["pending_count"], 2)
+            self.assertEqual(rep_pend["results"][0]["allow_pending_reason"], "waiting #79/#105")
+            self.assertFalse(rep_pend["results"][0]["ok"])
+
+            # allow_pending MUST NOT suppress operational errors like missing mirror,
+            # and a bad non-git mirror MUST NOT abort checking subsequent targets.
+            bad_dir = td / "not_a_repo"
+            bad_dir.mkdir()
+            rep_err = mod.run_drift_check(
+                [
+                    {"name": "bad_missing", "kind": "dir", "repo": "missing", "mirror_dir": str(td / "no.git"), "live_path": str(live_dir)},
+                    {"name": "bad_nongit", "kind": "dir", "repo": "nongit", "mirror_dir": str(bad_dir), "live_path": str(live_dir)},
+                    {"name": "still_checked", "kind": "file", "repo": "demo", "mirror_dir": str(bare), "repo_path": "tools/run", "live_path": str(live_dir / "tools" / "run")},
+                ],
+                allow_pending={"bad_missing": "pending", "bad_nongit": "pending"},
+                notify=False,
+            )
+            self.assertFalse(rep_err["ok"])
+            self.assertEqual(rep_err["drift_count"], 3)
+            self.assertEqual(rep_err["pending_count"], 0)
+            self.assertIn("cannot_resolve_ref", rep_err["results"][1]["error"])
+            self.assertEqual(rep_err["results"][2]["modified"], ["tools/run"])
+
+    def test_notify_sends_only_unallowlisted_drift_to_both_recipients(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        mod = _load()
+        seen: list[dict] = []
+
+        class _FakeMCP(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                seen.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}}')
+
+            def log_message(self, *_a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _FakeMCP)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td_s:
+                td = Path(td_s)
+                tok = td / "tok"
+                tok.write_text("dummy\n", encoding="utf-8")
+                mod.AGILE_MCP_URL = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                mod.AGILE_TOKEN_FILE = tok
+                _, bare = _init_repo_and_bare(td, {"a.py": "1\n"})
+                live_dir = td / "live"
+                live_dir.mkdir()
+                (live_dir / "a.py").write_text("2\n", encoding="utf-8")
+                targets = [
+                    {"name": "pending_one", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)},
+                    {"name": "real_drift", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)},
+                ]
+                rep = mod.run_drift_check(targets, allow_pending={"pending_one": "waiting"}, notify=True)
+                self.assertEqual(rep["drift_count"], 1)
+                self.assertEqual(rep["pending_count"], 1)
+                self.assertEqual(rep["notify_result"], "agile:neon,agile:hq")
+                self.assertEqual([p["params"]["arguments"]["recipient"] for p in seen], ["neon", "hq"])
+                for p in seen:
+                    body = p["params"]["arguments"]["body"]
+                    self.assertIn("real_drift", body)
+                    self.assertNotIn("pending_one", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_export_ignore_symlinks_tracked_pyc_and_unreadable_dir(self) -> None:
+        import os
+
+        mod = _load()
+        with tempfile.TemporaryDirectory() as td_s:
+            td = Path(td_s)
+            work, bare = _init_repo_and_bare(
+                td,
+                {
+                    "keep.py": "print(1)\n",
+                    "ignored.txt": "must still be checked\n",
+                    ".gitattributes": "ignored.txt export-ignore\n",
+                    "cache.pyc": "tracked-pyc\n",
+                },
+            )
+            (work / "link").symlink_to("target_a")
+            (work / "realdir").mkdir()
+            (work / "realdir" / "inside.txt").write_text("hi\n", encoding="utf-8")
+            (work / "dirlink").symlink_to("realdir")
+            (work / "dirlink.pyc").symlink_to("realdir")
+            (work / "venv").symlink_to("realdir")
+            subprocess.run(["git", "-C", str(work), "add", "link", "realdir", "dirlink", "dirlink.pyc", "venv"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "add symlinks"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "keep.py").write_text("print(1)\n", encoding="utf-8")
+            (live_dir / ".gitattributes").write_text("ignored.txt export-ignore\n", encoding="utf-8")
+            (live_dir / "cache.pyc").write_text("tracked-pyc\n", encoding="utf-8")
+            (live_dir / "link").symlink_to("target_b")
+            (live_dir / "realdir").mkdir()
+            (live_dir / "realdir" / "inside.txt").write_text("hi\n", encoding="utf-8")
+            (live_dir / "dirlink").symlink_to("realdir")
+            (live_dir / "dirlink.pyc").symlink_to("realdir")
+            (live_dir / "venv").symlink_to("realdir")
+            (live_dir / "extra_dirlink").symlink_to("realdir")
+            # ignored.txt intentionally deleted from LIVE -> MUST be caught as missing!
+            # cache.pyc is skipped on BOTH sides -> MUST NOT report missing!
+            # dirlink -> realdir matches tracked symlink -> MUST NOT report missing!
+            # extra_dirlink -> realdir is extra -> MUST be caught as extra!
+            targets = [{"name": "edge", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+            rep = mod.run_drift_check(targets, notify=False)
+            self.assertFalse(rep["ok"])
+            r0 = rep["results"][0]
+            self.assertEqual(r0["missing"], ["ignored.txt"])
+            self.assertEqual(r0["modified"], ["link"])
+            self.assertEqual(r0["extra"], ["extra_dirlink"])
+
+            # Restore ignored.txt, fix symlink, remove extra_dirlink -> clean!
+            (live_dir / "ignored.txt").write_text("must still be checked\n", encoding="utf-8")
+            (live_dir / "link").unlink()
+            (live_dir / "link").symlink_to("target_a")
+            (live_dir / "extra_dirlink").unlink()
+            rep_clean = mod.run_drift_check(targets, notify=False)
+            self.assertTrue(rep_clean["ok"])
+
+            # Unreadable live directory MUST fail target check instead of silently skipping (skip if running as root).
+            if os.geteuid() != 0:
+                secret_dir = live_dir / "unreadable"
+                secret_dir.mkdir()
+                (secret_dir / "hidden.txt").write_text("x\n", encoding="utf-8")
+                os.chmod(secret_dir, 0)
+                try:
+                    rep_unr = mod.run_drift_check(targets, notify=False)
+                    self.assertFalse(rep_unr["ok"])
+                    self.assertIn("PermissionError", rep_unr["results"][0]["error"])
+                finally:
+                    os.chmod(secret_dir, 0o700)
+
+    def test_directory_symlinks_tracked_modified_and_extra(self) -> None:
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            work, bare = _init_repo_and_bare(td, {"real_a/file.txt": "a\n", "real_b/file.txt": "b\n"})
+            (work / "dirlink").symlink_to("real_a")
+            subprocess.run(["git", "-C", str(work), "add", "dirlink"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "add dir symlink"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bare), "fetch", str(work), "main:main"], check=True, capture_output=True)
+
+            live_dir = td / "live"
+            (live_dir / "real_a").mkdir(parents=True)
+            (live_dir / "real_b").mkdir(parents=True)
+            (live_dir / "real_a" / "file.txt").write_text("a\n", encoding="utf-8")
+            (live_dir / "real_b" / "file.txt").write_text("b\n", encoding="utf-8")
+            (live_dir / "dirlink").symlink_to("real_a")
+
+            targets = [{"name": "dirsym", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+            # 1. Matching tracked symlink to an existing directory -> clean (not missing).
+            rep_ok = mod.run_drift_check(targets, notify=False)
+            self.assertTrue(rep_ok["ok"], rep_ok)
+
+            # 2. Extra symlink to an existing directory + repointed tracked dir symlink -> both caught.
+            (live_dir / "dirlink").unlink()
+            (live_dir / "dirlink").symlink_to("real_b")
+            (live_dir / "extra_dirlink").symlink_to("real_a")
+            rep_bad = mod.run_drift_check(targets, notify=False)
+            self.assertFalse(rep_bad["ok"])
+            r0 = rep_bad["results"][0]
+            self.assertEqual(r0["modified"], ["dirlink"])
+            self.assertEqual(r0["extra"], ["extra_dirlink"])
+            self.assertEqual(r0["missing"], [])
+
+    def test_ignore_patterns_require_reason_and_keep_ignored_count(self) -> None:
+        mod = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            _, bare = _init_repo_and_bare(td, {"app.py": "print(1)\n", "tests/test_app.py": "assert True\n"})
+            live_dir = td / "live"
+            live_dir.mkdir()
+            (live_dir / "app.py").write_text("print(1)\n", encoding="utf-8")
+            (live_dir / "SOURCE_SHA").write_text("deadbeef\n", encoding="utf-8")
+            (live_dir / "provenance.json").write_text("{}\n", encoding="utf-8")
+            targets = [{"name": "svc", "kind": "dir", "repo": "demo", "mirror_dir": str(bare), "live_path": str(live_dir)}]
+
+            # Empty reason MUST fail closed (never silently allow unreasoned ignores).
+            with self.assertRaises(ValueError):
+                mod.run_drift_check(targets, ignore_patterns={"SOURCE_SHA": "   "}, notify=False)
+
+            rep = mod.run_drift_check(
+                targets,
+                ignore_patterns={"SOURCE_SHA": "deploy stamp", "provenance.json": "deploy stamp", "tests/*": "tests not deployed"},
+                notify=False,
+            )
+            self.assertTrue(rep["ok"], rep)
+            r0 = rep["results"][0]
+            self.assertEqual(r0["ignored_count"], 3)
+            self.assertEqual(r0["modified_count"], 0)
+            self.assertEqual(r0["missing_count"], 0)
+            self.assertEqual(r0["extra_count"], 0)
+
+            # A modified tracked file MUST NOT be hidden by ignore_patterns.
+            (live_dir / "app.py").write_text("print(2)\n", encoding="utf-8")
+            rep_mod = mod.run_drift_check(
+                targets,
+                ignore_patterns={"app.py": "should not hide modified tracked file"},
+                notify=False,
+            )
+            self.assertFalse(rep_mod["ok"])
+            self.assertEqual(rep_mod["results"][0]["modified"], ["app.py"])
+
+
+
+if __name__ == "__main__":
+    unittest.main()
