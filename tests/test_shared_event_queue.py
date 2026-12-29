@@ -428,20 +428,30 @@ class SharedEventQueuePG17ProofTests(unittest.TestCase):
         assert queued is not None
         self.assertEqual(queued.status, "queued")
 
-        entered_wait = threading.Event()
+        rechecked = threading.Event()
+        stop_listener = threading.Event()
 
         def on_life(ev: str, meta: dict[str, object]) -> None:
-            if ev == "recheck_durable" and not meta.get("found"):
-                entered_wait.set()
+            # Only the losing listener sees the committed, unexpired lease.
+            if ev == "recheck_durable" and not meta.get("found") and float(meta.get("next_deadline_s") or 0) > 1:
+                rechecked.set()
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(queue.claim_job, "gpu:bombadil-4090", "hq-gpu-runner", lease_s=30.0, wait_s=2.0)
-            f2 = pool.submit(queue.claim_job, "gpu:bombadil-4090", "hq-gpu-runner-2", lease_s=30.0, wait_s=0.4, lifecycle_hook=on_life)
-            if entered_wait.wait(timeout=1.0):
+            claims = [
+                pool.submit(queue.claim_job, "gpu:bombadil-4090", worker, lease_s=30.0,
+                            wait_s=10.0, lifecycle_hook=on_life, stop_event=stop_listener)
+                for worker in ("hq-gpu-runner", "hq-gpu-runner-2")
+            ]
+            try:
+                self.assertTrue(rechecked.wait(2.0), "listener did not observe the claimed job")
                 with psycopg.connect(self.dsn, autocommit=True) as conn:
                     for _ in range(3):
+                        rechecked.clear()
                         conn.execute("SELECT pg_notify(%s, %s)", (queue.jobs_channel, '{"resource_class":"gpu:bombadil-4090"}'))
-            claimed = [r for r in (f1.result(timeout=3.0), f2.result(timeout=3.0)) if r is not None]
+                        self.assertTrue(rechecked.wait(2.0), "duplicate notification did not wake listener")
+            finally:
+                stop_listener.set()
+            claimed = [lease for future in claims if (lease := future.result(timeout=3.0)) is not None]
         self.assertEqual(len(claimed), 1)
         lease = claimed[0]
 

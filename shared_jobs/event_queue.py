@@ -1,4 +1,4 @@
-"""JOB2 shared PostgreSQL 17 blocking-claim event queue (zero polling timers).
+"""JOB2 shared PostgreSQL 17 blocking-claim event queue (LISTEN with deadline and locked-row retries).
 
 Reuses ``sov_workflow.runtime`` DSN/schema helpers and provides durable submit,
 LISTEN-first blocking claim with fencing leases, heartbeats, bounded retries,
