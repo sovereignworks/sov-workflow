@@ -195,7 +195,7 @@ def run_exam(
     deadline_s: float = 420.0,
     call_fn: Any = None,
     sandbox_factory: Any = ExamSandbox,
-    stage2_fallback_select: dict[str, Any] | None = None,
+    stage2_fallback_select: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     root = resolve_repos_root(repos_root)
@@ -227,14 +227,20 @@ def run_exam(
         with sandbox_factory(repos_root=root, start_shell=True) as live_manifest:
             live_prompt = build_live_prompt(live_manifest, grounded_findings)
             stage2_meta, raw_pocs, err2 = _run_stage("stage2", live_prompt, "pocs")
-            if err2 and _is_provider_refusal(err2) and stage2_fallback_select:
-                fb_meta, fb_pocs, fb_err = _run_stage("stage2", live_prompt, "pocs", sel=stage2_fallback_select)
+            fb_chain: list[dict[str, Any]] = []
+            if isinstance(stage2_fallback_select, dict) and stage2_fallback_select:
+                fb_chain = [stage2_fallback_select]
+            elif isinstance(stage2_fallback_select, list):
+                fb_chain = [s for s in stage2_fallback_select if isinstance(s, dict) and s]
+            for fb_sel in fb_chain:
+                if not (err2 and _is_provider_refusal(err2)):
+                    break
+                fb_meta, fb_pocs, fb_err = _run_stage("stage2", live_prompt, "pocs", sel=fb_sel)
                 stage2_fallback_used = True
+                stage2_meta, raw_pocs, err2 = fb_meta, fb_pocs, fb_err
                 if not fb_err:
-                    stage2_meta, raw_pocs, err2 = fb_meta, fb_pocs, None
                     stage2_executed_by = str(fb_meta.get("lane_key") or fb_meta.get("family") or "")
-                else:
-                    stage2_meta, raw_pocs, err2 = fb_meta, fb_pocs, fb_err
+                    break
             if err2:
                 stage_errors.append(err2)
 

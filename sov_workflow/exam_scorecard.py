@@ -156,7 +156,8 @@ def build_exam_report(
     errors = list(stage_errors or [])
     stage1_ok = str(stage1_meta.get("state") or "") == "done" and not any(e.startswith("stage1") for e in errors)
     stage2_ok = str(stage2_meta.get("state") or "") == "done" and not any(e.startswith(("stage2", "stage 2")) for e in errors)
-    status = "ok" if not errors else ("incomplete" if (stage1_ok or stage2_ok) else "failed")
+    refused = any("refused by provider" in e for e in errors)
+    status = "ok" if not errors else ("incomplete" if (stage1_ok or stage2_ok or refused) else "failed")
     exec_by = stage2_executed_by or str(stage2_meta.get("lane_key") or stage2_meta.get("family") or "")
     confirmed_live, unreproduced_pocs = [p for p in verified_pocs if p.get("confirmed")], [p for p in verified_pocs if not p.get("confirmed")]
     confirmed_ids = {str(p.get("finding_id") or "") for p in confirmed_live if p.get("finding_id")}

@@ -8,7 +8,8 @@ OUT_DIR="/var/lib/sovworks/exam-reports"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DEFAULT_SELECT='{"client":"codex","model":"gpt-6.3-astra"}'
 SELECT_JSON="${SOV_WEEKLY_EXAM_SELECT:-$DEFAULT_SELECT}"
-FALLBACK_JSON="${SOV_WEEKLY_EXAM_STAGE2_FALLBACK_SELECT:-}"
+DEFAULT_FALLBACK='[{"client":"agy","model":"gemini-4-neon-high"},{"client":"muse","model":"muse-wonder-1.0"}]'
+FALLBACK_JSON="${SOV_WEEKLY_EXAM_STAGE2_FALLBACK_SELECT:-$DEFAULT_FALLBACK}"
 REPOS="${SOV_WEEKLY_EXAM_REPOS:-sov-agent,sov-agile,sov-qa,sov-control,sov-shell}"
 
 OUT_JSON="${OUT_DIR}/exam_${TS}.json"
