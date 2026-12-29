@@ -360,6 +360,7 @@ def build_qa_runtime_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "program_code": str(args.program), "execution_mode": validate_execution_mode(args.execution_mode),
         "stop_before_merge": bool(args.stop_before_merge),
         "enable_phase3_recovery": bool(getattr(args, "enable_phase3_recovery", False)),
+        "author_call_timeout_s": getattr(args, "author_timeout_s", None),
     }
 
 
@@ -376,6 +377,7 @@ def parse_qa_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("--max-story-attempts", {"type": int, "default": 2}), ("--no-bwrap", {"action": "store_true"}),
         ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
         ("--stop-before-merge", {"action": "store_true"}), ("--enable-phase3-recovery", {"action": "store_true"}),
+        ("--author-timeout-s", {"type": int, "default": None}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     return parser.parse_args(argv)
